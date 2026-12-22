@@ -3,7 +3,7 @@
 零第三方依赖的 **Go** 多账号切换工具与 **Google Antigravity CLI (`agy`) 原生插件**，支持 **Linux** 与 **macOS**。
 
 ## 特性
-- **零外部依赖**：纯 Go 标准库实现（`go.mod` 无第三方依赖），不依赖 `@fikrilal/agy-auth` 或其他外部工具包。
+- **零外部依赖**：纯 Go 标准库实现（`go.mod` 无任何第三方依赖），开箱即用。
 - **自动中英文切换**：根据系统语言自动选择中文或英文输出（按 `AGY_ACCOUNT_LANG` → `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE` → macOS `AppleLanguages` 顺序检测），覆盖 CLI、Hook、MCP 工具描述与交接摘要；可通过 `AGY_ACCOUNT_LANG=zh|en` 手动覆盖。
 - **Linux & macOS 跨平台**：
   - macOS：原生 `/usr/bin/security`（Keychain，`service=gemini`, `account=antigravity`）+ 文件镜像同步；通过 `security -i` stdin 写入避免明文暴露在进程参数中。

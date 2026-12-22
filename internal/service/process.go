@@ -184,7 +184,7 @@ func isAgyServerCommand(args []string) bool {
 
 // hasCustomProfileDirFlag reports whether an `agy` invocation passes `--gemini-dir` or
 // `--app-data-dir`. Upstream agy CLI shares a single global OS keyring slot regardless of
-// these flags (google-antigravity/antigravity-cli#1610), which can cause concurrent token overwrites.
+// these flags, which can cause concurrent token overwrites.
 func hasCustomProfileDirFlag(args []string) bool {
 	for _, raw := range args[1:] {
 		arg := strings.TrimSpace(raw)

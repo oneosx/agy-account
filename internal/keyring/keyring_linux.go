@@ -50,7 +50,7 @@ func (l *linuxSecretService) Probe(ctx context.Context) error {
 }
 
 func (l *linuxSecretService) Get(ctx context.Context, service, account string) ([]byte, error) {
-	// Match zalando/go-keyring attribute convention ("service" + "username"),
+	// Match Secret Service attribute convention ("service" + "username"),
 	// falling back to ("service" + "account").
 	if val, err := l.lookup(ctx, "service", service, "username", account); err == nil {
 		return val, nil
