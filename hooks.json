@@ -1,0 +1,11 @@
+{
+  "agy-account-session": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "./scripts/run.sh hook session-start",
+        "timeout": 5
+      }
+    ]
+  }
+}

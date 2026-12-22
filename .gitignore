@@ -1,0 +1,18 @@
+# Build artifacts
+/bin/
+*.exe
+*.test
+*.out
+coverage.txt
+
+# Exported account bundles & backups
+*.enc
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
