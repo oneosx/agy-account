@@ -22,7 +22,7 @@ import (
 	"agy-account/internal/store"
 )
 
-const version = "0.5.0"
+const version = "0.6.0"
 
 func main() {
 	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
@@ -304,6 +304,9 @@ func runStatus(ctx context.Context, svc *service.Service, args []string, stdout 
 		fmt.Fprintln(stdout, i18n.Tf("agy Version:     %s", "agy 版本:        %s", res.AgyVersion))
 	}
 	fmt.Fprintln(stdout, i18n.Tf("Store Dir:       %s (%d saved)", "存储目录:        %s（已保存 %d 个）", res.StoreDir, res.SavedCount))
+	if res.KeyStorage != "" {
+		fmt.Fprintln(stdout, i18n.Tf("Master Key:      %s", "加密主密钥:      %s", res.KeyStorage))
+	}
 	fmt.Fprintln(stdout, i18n.Tf("Keyring:         %s (available: %t)", "系统钥匙串:      %s（可用: %t）", res.KeyringBackend, res.KeyringAvailable))
 	fmt.Fprintln(stdout, i18n.Tf("Unified Session: %s", "统一会话文件:    %s", emptyDash(res.UnifiedSessionFile)))
 	fmt.Fprintln(stdout, i18n.Tf("Unified Token:   %s", "统一令牌镜像:    %s", emptyDash(res.UnifiedTokenFile)))
@@ -328,12 +331,19 @@ func runStatus(ctx context.Context, svc *service.Service, args []string, stdout 
 func runSwitch(ctx context.Context, svc *service.Service, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("switch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var restart, forceRestart, asJSON bool
-	fs.BoolVar(&restart, "restart", false, i18n.T("Run `agy server restart` after switching", "切换后执行 `agy server restart`"))
+	var restart, noRestart, forceRestart, waitRestart, strict, asJSON bool
+	fs.BoolVar(&restart, "restart", false, i18n.T("Restart running agy server after switching (default: auto)", "切换后重启运行中的 agy server（默认自动执行）"))
+	fs.BoolVar(&noRestart, "no-restart", false, i18n.T("Skip automatic `agy server restart` after switching", "切换后跳过自动重启 agy server"))
 	fs.BoolVar(&forceRestart, "force-restart", false, i18n.T("Pass --force when restarting agy server", "重启 agy server 时传递 --force"))
+	fs.BoolVar(&waitRestart, "wait-restart", false, i18n.T("Wait for active turns before restarting agy server (--wait)", "等待活跃对话结束后再重启 agy server（--wait）"))
+	fs.BoolVar(&strict, "strict", false, i18n.T("Abort switch if active agy processes are running", "检测到活跃 agy 进程时中止切号"))
 	fs.BoolVar(&asJSON, "json", false, i18n.T("Output JSON", "以 JSON 格式输出"))
 
 	alias, err := parseOptionalAliasAndFlags(fs, args)
+	if err != nil {
+		return err
+	}
+	swOpts, err := resolveSwitchServerOpts(restart, noRestart, forceRestart, waitRestart, strict)
 	if err != nil {
 		return err
 	}
@@ -344,10 +354,7 @@ func runSwitch(ctx context.Context, svc *service.Service, args []string, stdin i
 		}
 	}
 
-	res, err := svc.Switch(ctx, alias, service.SwitchOptions{
-		RestartServer: restart || forceRestart,
-		ForceRestart:  forceRestart,
-	})
+	res, err := svc.Switch(ctx, alias, swOpts)
 	if err != nil {
 		return err
 	}
@@ -394,11 +401,18 @@ func printSwitchResult(res *service.SwitchResult, stdout, stderr io.Writer) {
 	if res.BackupPath != "" {
 		fmt.Fprintln(stdout, i18n.Tf("Backup: %s", "切换前备份: %s", res.BackupPath))
 	}
-	if res.ServerRestarted {
-		fmt.Fprintln(stdout, i18n.T("Server: restarted", "后台服务: 已重启"))
-	}
+	printServerRestartOutcome(stdout, res.ServerRestarted, res.ServerRestartScheduled, res.ServerRestartPID)
 	printWarnings(stderr, res.Sync.Warnings)
 	fmt.Fprintln(stdout, i18n.Tf("Next: %s", "下一步: %s", res.NextAction))
+}
+
+func printServerRestartOutcome(stdout io.Writer, restarted, scheduled bool, pid int) {
+	switch {
+	case restarted:
+		fmt.Fprintln(stdout, i18n.T("Server: restarted", "后台服务: 已重启"))
+	case scheduled:
+		fmt.Fprintln(stdout, i18n.Tf("Server: scheduled background restart (--wait, PID %d)", "后台服务: 已排期安全重启（--wait，PID %d）", pid))
+	}
 }
 
 func runNext(ctx context.Context, svc *service.Service, args []string, stdout, stderr io.Writer) error {
@@ -406,16 +420,23 @@ func runNext(ctx context.Context, svc *service.Service, args []string, stdout, s
 	fs.SetOutput(stderr)
 	var group string
 	var minQuota int
-	var onlyIfLow, restart, forceRestart, dryRun, asJSON bool
+	var onlyIfLow, restart, noRestart, forceRestart, waitRestart, strict, dryRun, asJSON bool
 	fs.StringVar(&group, "group", "", i18n.T("Optional quota group filter: gemini or 3p/claude", "可选配额分组过滤: gemini 或 3p/claude"))
 	fs.IntVar(&minQuota, "min-quota", 0, i18n.T("Minimum remaining quota percent threshold (0-100)", "最低剩余额度百分比阈值（0-100）"))
 	fs.BoolVar(&onlyIfLow, "if-low", false, i18n.T("Only switch if current account's cached quota is below --min-quota", "仅在当前账号缓存额度低于 --min-quota 阈值时才切换"))
-	fs.BoolVar(&restart, "restart", false, i18n.T("Run `agy server restart` after switching", "切换后执行 `agy server restart`"))
+	fs.BoolVar(&restart, "restart", false, i18n.T("Restart running agy server after switching (default: auto)", "切换后重启运行中的 agy server（默认自动执行）"))
+	fs.BoolVar(&noRestart, "no-restart", false, i18n.T("Skip automatic `agy server restart` after switching", "切换后跳过自动重启 agy server"))
 	fs.BoolVar(&forceRestart, "force-restart", false, i18n.T("Pass --force when restarting agy server", "重启 agy server 时传递 --force"))
+	fs.BoolVar(&waitRestart, "wait-restart", false, i18n.T("Wait for active turns before restarting agy server (--wait)", "等待活跃对话结束后再重启 agy server（--wait）"))
+	fs.BoolVar(&strict, "strict", false, i18n.T("Abort switch if active agy processes are running", "检测到活跃 agy 进程时中止切号"))
 	fs.BoolVar(&dryRun, "dry-run", false, i18n.T("Only preview the recommended next account without switching", "仅预览推荐的下一个账号，不执行切换"))
 	fs.BoolVar(&asJSON, "json", false, i18n.T("Output JSON", "以 JSON 格式输出"))
 
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	swOpts, err := resolveSwitchServerOpts(restart, noRestart, forceRestart, waitRestart, strict)
+	if err != nil {
 		return err
 	}
 
@@ -423,10 +444,7 @@ func runNext(ctx context.Context, svc *service.Service, args []string, stdout, s
 		Group:     group,
 		MinQuota:  minQuota,
 		OnlyIfLow: onlyIfLow,
-	}, service.SwitchOptions{
-		RestartServer: restart || forceRestart,
-		ForceRestart:  forceRestart,
-	}, dryRun)
+	}, swOpts, dryRun)
 	if err != nil {
 		return err
 	}
@@ -637,10 +655,12 @@ func runBackup(ctx context.Context, svc *service.Service, args []string, stdout,
 		fs := flag.NewFlagSet("backup restore", flag.ContinueOnError)
 		fs.SetOutput(stderr)
 		var saveAs string
-		var restart, forceRestart, asJSON bool
+		var restart, noRestart, forceRestart, waitRestart, asJSON bool
 		fs.StringVar(&saveAs, "save-as", "", i18n.T("Also save the restored credentials under this alias", "恢复的同时将凭据保存为指定别名"))
-		fs.BoolVar(&restart, "restart", false, i18n.T("Run `agy server restart` after restoring", "恢复后执行 `agy server restart`"))
+		fs.BoolVar(&restart, "restart", false, i18n.T("Restart running agy server after restoring (default: auto)", "恢复后重启运行中的 agy server（默认自动执行）"))
+		fs.BoolVar(&noRestart, "no-restart", false, i18n.T("Skip automatic `agy server restart` after restoring", "恢复后跳过自动重启 agy server"))
 		fs.BoolVar(&forceRestart, "force-restart", false, i18n.T("Pass --force when restarting agy server", "重启 agy server 时传递 --force"))
+		fs.BoolVar(&waitRestart, "wait-restart", false, i18n.T("Wait for active turns before restarting agy server (--wait)", "等待活跃对话结束后再重启 agy server（--wait）"))
 		fs.BoolVar(&asJSON, "json", false, i18n.T("Output JSON", "以 JSON 格式输出"))
 
 		target, err := parseOptionalAliasAndFlags(fs, args[1:])
@@ -650,11 +670,12 @@ func runBackup(ctx context.Context, svc *service.Service, args []string, stdout,
 		if target == "" {
 			target = "latest"
 		}
+		swOpts, err := resolveSwitchServerOpts(restart, noRestart, forceRestart, waitRestart, false)
+		if err != nil {
+			return err
+		}
 
-		res, err := svc.RestoreBackup(ctx, target, saveAs, service.SwitchOptions{
-			RestartServer: restart || forceRestart,
-			ForceRestart:  forceRestart,
-		})
+		res, err := svc.RestoreBackup(ctx, target, saveAs, swOpts)
 		if err != nil {
 			return err
 		}
@@ -668,6 +689,7 @@ func runBackup(ctx context.Context, svc *service.Service, args []string, stdout,
 		if res.BackupPath != "" {
 			fmt.Fprintln(stdout, i18n.Tf("Safety backup: %s", "恢复前备份: %s", res.BackupPath))
 		}
+		printServerRestartOutcome(stdout, res.ServerRestarted, res.ServerRestartScheduled, res.ServerRestartPID)
 		printWarnings(stderr, res.Sync.Warnings)
 		fmt.Fprintln(stdout, i18n.Tf("Next: %s", "下一步: %s", res.NextAction))
 		return nil
@@ -952,10 +974,43 @@ func runDoctor(ctx context.Context, svc *service.Service, args []string, stdout 
 
 func runUsage(ctx context.Context, svc *service.Service, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("usage", flag.ContinueOnError)
-	var asJSON bool
+	var all, force, asJSON bool
+	fs.BoolVar(&all, "all", false, i18n.T("Serially refresh cached quota for all enabled accounts and restore original credentials", "串行刷新所有已启用账号的额度缓存并恢复原登录态"))
+	fs.BoolVar(&force, "force", false, i18n.T("Allow `usage --all` even when active agy processes are detected", "即使检测到活跃 agy 进程也强制执行 `usage --all`"))
 	fs.BoolVar(&asJSON, "json", false, i18n.T("Output JSON", "以 JSON 格式输出"))
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if all {
+		res, err := svc.UsageAll(ctx, force)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			return writeJSON(stdout, res)
+		}
+		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
+		fmt.Fprintln(tw, i18n.T("ALIAS\tEMAIL\tQUOTA\tSTATUS", "别名\t邮箱\t额度摘要\t状态"))
+		for _, item := range res.Accounts {
+			status := i18n.T("ok", "成功")
+			summary := item.Summary
+			if item.Error != "" {
+				status = "ERR: " + item.Error
+			}
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", item.Alias, emptyDash(item.Email), emptyDash(summary), status)
+		}
+		if err := tw.Flush(); err != nil {
+			return err
+		}
+		fmt.Fprintln(stdout, i18n.Tf(
+			"Refreshed %d/%d enabled account(s); restored credentials (%s).",
+			"已刷新 %d/%d 个已启用账号；已恢复原登录态（%s）。",
+			res.Succeeded,
+			res.Total,
+			emptyDash(res.RestoredAlias),
+		))
+		printWarnings(stdout, res.Warnings)
+		return nil
 	}
 	out, _, _, err := svc.Usage(ctx, asJSON)
 	if err != nil {
@@ -1144,6 +1199,35 @@ func selectAccountInteractive(ctx context.Context, svc *service.Service, stdin i
 	return "", errors.New(i18n.Tf("unknown account alias %q", "未找到账号别名 %q", choice))
 }
 
+func defaultAutoRestart() bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv("AGY_ACCOUNT_AUTO_RESTART")))
+	switch v {
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
+func resolveSwitchServerOpts(restart, noRestart, forceRestart, waitRestart, strict bool) (service.SwitchOptions, error) {
+	if noRestart && (restart || forceRestart || waitRestart) {
+		return service.SwitchOptions{}, errors.New(i18n.T(
+			"cannot pass --no-restart together with --restart/--force-restart/--wait-restart",
+			"不能同时传入 --no-restart 与 --restart/--force-restart/--wait-restart",
+		))
+	}
+	autoRestart := defaultAutoRestart()
+	if noRestart {
+		autoRestart = false
+	}
+	return service.SwitchOptions{
+		RestartServer: autoRestart || restart || forceRestart || waitRestart,
+		ForceRestart:  forceRestart,
+		WaitRestart:   waitRestart,
+		Strict:        strict,
+	}, nil
+}
+
 func resolvePassphrase(flagVal string, confirm bool, stdin io.Reader, stderr io.Writer) (string, error) {
 	if strings.TrimSpace(flagVal) != "" {
 		return flagVal, nil
@@ -1153,21 +1237,20 @@ func resolvePassphrase(flagVal string, confirm bool, stdin io.Reader, stderr io.
 	}
 	reader := bufio.NewReader(stdin)
 	fmt.Fprint(stderr, i18n.T("Enter passphrase: ", "请输入加密口令: "))
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
+	pass, err := readPassphraseLine(stdin, reader, stderr)
+	if err != nil {
 		return "", err
 	}
-	pass := strings.TrimRight(line, "\r\n")
 	if strings.TrimSpace(pass) == "" {
 		return "", errors.New(i18n.T("passphrase cannot be empty", "口令不能为空"))
 	}
 	if confirm {
 		fmt.Fprint(stderr, i18n.T("Confirm passphrase: ", "请再次确认口令: "))
-		line2, err2 := reader.ReadString('\n')
-		if err2 != nil && !errors.Is(err2, io.EOF) {
+		pass2, err2 := readPassphraseLine(stdin, reader, stderr)
+		if err2 != nil {
 			return "", err2
 		}
-		if pass != strings.TrimRight(line2, "\r\n") {
+		if pass != pass2 {
 			return "", errors.New(i18n.T("passphrases do not match", "两次输入的口令不一致"))
 		}
 	}
@@ -1206,9 +1289,9 @@ Commands:
   login <alias> [--no-browser] [--email ...]  Run agy login and snapshot the new account
   list [--json]                               List saved accounts and live match
   status [--json]                             Show live auth, keyring, store, and server status
-  switch [alias] [--restart] [--force-restart]
-                                              Switch active credentials (interactive picker if alias omitted)
-  next [--group gemini|3p] [--min-quota N] [--if-low] [--restart] [--dry-run]
+  switch [alias] [--no-restart] [--force-restart] [--wait-restart] [--strict]
+                                              Switch credentials & auto-restart running agy server
+  next [--group gemini|3p] [--min-quota N] [--if-low] [--no-restart] [--strict] [--dry-run]
                                               Smart-switch to next enabled account by priority/quota/rotation
   continue [alias|--next] [--min-quota N] [-r <id>] [--model <m>] [--handoff] [--no-restart] [--dry-run]
                                               Switch account, restart agy server, and resume coding
@@ -1217,7 +1300,7 @@ Commands:
   disable <alias> / enable <alias>            Exclude or re-include an account in smart rotation
   handoff [-r <id>] [--target <alias>] [--out <file>]
                                               Generate a local progress handoff summary markdown
-  backup <list|restore [name|latest]> [--save-as <alias>] [--restart]
+  backup <list|restore [name|latest]> [--save-as <alias>] [--no-restart]
                                               List or restore encrypted pre-switch backups
   export <file> [--aliases a,b] [--passphrase ...]
                                               Export accounts into a passphrase-encrypted portable bundle
@@ -1227,7 +1310,7 @@ Commands:
   doctor [--json]                             Run environment, credential, process, permission, and server diagnostics
   remove <alias>                              Delete a saved account profile
   rename <old> <new>                          Rename a saved account alias
-  usage [--json]                              Check current account quota and cache summary
+  usage [--all] [--force] [--json]            Check current (or all enabled) account quota and cache summary
   mcp                                         Start MCP stdio server (used by agy plugin)
   hook session-start                          Antigravity SessionStart hook handler
   version                                     Show version, platform, keyring, and language
@@ -1235,8 +1318,11 @@ Commands:
 Environment Variables:
   AGY_ACCOUNT_LANG          Override display language (zh or en; auto-detected from system locale)
   AGY_ACCOUNT_HOME          Override encrypted profile store directory (default: ~/.config/agy-account)
+  AGY_ACCOUNT_KEY_BACKEND   Set "file" to force 0600 file key instead of OS keyring master key storage
+  AGY_ACCOUNT_AUTO_RESTART  Set "0"/"false" to disable automatic agy server restart on switch/next
   AGY_ACCOUNT_MAX_BACKUPS   Max encrypted backups to keep during rotation (default: 20)
   AGY_ACCOUNT_PASSPHRASE    Passphrase for non-interactive export/import
+  AGY_BRAIN_DIR             Override Antigravity brain directory for stats/handoff
   AGY_UNIFIED_SESSION_FILE  Override unified session file (default: ~/.gemini/antigravity-unified-session)
   AGY_UNIFIED_TOKEN_FILE    Override unified OAuth token file (default: ~/.gemini/antigravity-cli/antigravity-oauth-token-unified)
   AGY_TOKEN_FILE            Override legacy agy token mirror file (default: ~/.gemini/antigravity-cli/antigravity-oauth-token)
@@ -1250,8 +1336,9 @@ Environment Variables:
   login <别名> [--no-browser] [--email ...]    登出后运行 agy login 并自动保存新账号
   list [--json]                                列出已保存账号、缓存额度与实时匹配状态
   status [--json]                              查看当前登录态、钥匙串、存储与后台服务状态
-  switch [别名] [--restart] [--force-restart]  切换当前凭据（省略别名时交互选择；自动回写刷新令牌）
-  next [--group gemini|3p] [--min-quota N] [--if-low] [--restart] [--dry-run]
+  switch [别名] [--no-restart] [--force-restart] [--wait-restart] [--strict]
+                                               切换当前凭据并自动重启运行中的 agy server
+  next [--group gemini|3p] [--min-quota N] [--if-low] [--no-restart] [--strict] [--dry-run]
                                                按优先级、最低额度阈值与轮换顺序自动切换下一个可用账号
   continue [别名|--next] [--min-quota N] [-r <id>] [--model <m>] [--handoff] [--no-restart] [--dry-run]
                                                一键切号、重启 agy server 并继续编码进度
@@ -1260,7 +1347,7 @@ Environment Variables:
   disable <别名> / enable <别名>                禁用或重新启用账号（控制是否参与智能轮换）
   handoff [-r <id>] [--target <别名>] [--out <文件>]
                                                生成本地进度交接摘要 Markdown
-  backup <list|restore [文件名|latest]> [--save-as <别名>] [--restart]
+  backup <list|restore [文件名|latest]> [--save-as <别名>] [--no-restart]
                                                查看或恢复切换前自动保存的加密备份
   export <文件> [--aliases a,b] [--passphrase ...]
                                                将账号加密导出为跨设备迁移包（PBKDF2 + AES-256-GCM）
@@ -1270,7 +1357,7 @@ Environment Variables:
   doctor [--json]                              自检运行环境、凭据文件、活跃进程、权限与后台服务状态
   remove <别名>                                删除已保存账号快照
   rename <旧别名> <新别名>                      重命名账号别名
-  usage [--json]                               通过 agy usage 查看并缓存当前账号额度
+  usage [--all] [--force] [--json]             查询当前（或批量刷新所有已启用）账号额度并缓存
   mcp                                          启动 MCP Stdio 服务（供 agy 插件调用）
   hook session-start                           Antigravity SessionStart 钩子处理程序
   version                                      查看版本、平台、钥匙串与语言设置
@@ -1278,8 +1365,11 @@ Environment Variables:
 环境变量:
   AGY_ACCOUNT_LANG          手动覆盖显示语言（zh 或 en；默认随系统语言自动检测）
   AGY_ACCOUNT_HOME          覆盖加密快照目录（默认: ~/.config/agy-account）
+  AGY_ACCOUNT_KEY_BACKEND   设为 "file" 可强制使用 0600 文件密钥而非系统钥匙串托管主密钥
+  AGY_ACCOUNT_AUTO_RESTART  设为 "0"/"false" 可关闭 switch/next 时的自动重启后台服务
   AGY_ACCOUNT_MAX_BACKUPS   加密备份最大保留数量（默认: 20）
   AGY_ACCOUNT_PASSPHRASE    非交互式 export/import 口令
+  AGY_BRAIN_DIR             覆盖 stats/handoff 读取的 Antigravity brain 目录
   AGY_UNIFIED_SESSION_FILE  覆盖统一会话文件路径（默认: ~/.gemini/antigravity-unified-session）
   AGY_UNIFIED_TOKEN_FILE    覆盖统一令牌文件路径（默认: ~/.gemini/antigravity-cli/antigravity-oauth-token-unified）
   AGY_TOKEN_FILE            覆盖旧版令牌镜像路径（默认: ~/.gemini/antigravity-cli/antigravity-oauth-token）

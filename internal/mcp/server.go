@@ -246,13 +246,17 @@ func (s *Server) toolDefinitions() []toolDefinition {
 					"restart_server": map[string]any{
 						"type": "boolean",
 						"description": i18n.T(
-							"Whether to run `agy server restart` after switching. Avoid setting true inside an active turn unless explicitly requested.",
-							"切换后是否执行 `agy server restart`；活跃对话中除非用户明确要求，建议保持 false。",
+							"Auto-schedule safe background `agy server restart --wait` when shared agy server is running (default: true). Pass false to skip.",
+							"当共享 agy server 运行中时，切号后是否在后台自动排期安全的 `agy server restart --wait`（默认 true，传入 false 可跳过）。",
 						),
 					},
 					"force_restart": map[string]any{
 						"type":        "boolean",
-						"description": i18n.T("Pass --force to `agy server restart` when restart_server is true.", "当 restart_server 为 true 时附加 --force 参数。"),
+						"description": i18n.T("Force immediate `agy server restart --force` instead of waiting for active turns.", "立即执行 `agy server restart --force` 强行重启（可能中断当前对话）。"),
+					},
+					"strict": map[string]any{
+						"type":        "boolean",
+						"description": i18n.T("Abort switching if any active agy CLI process is detected.", "检测到任何活跃 agy CLI 进程时中止切号。"),
 					},
 				},
 				"required":             []string{"alias"},
@@ -298,7 +302,15 @@ func (s *Server) toolDefinitions() []toolDefinition {
 					},
 					"restart_server": map[string]any{
 						"type":        "boolean",
-						"description": i18n.T("Whether to run `agy server restart` when apply is true.", "当 apply 为 true 时是否重启 agy server。"),
+						"description": i18n.T("Auto-schedule safe background `agy server restart --wait` when apply is true and shared server is running (default: true).", "当 apply 为 true 且共享 agy server 运行中时，是否在后台自动排期 `agy server restart --wait`（默认 true）。"),
+					},
+					"force_restart": map[string]any{
+						"type":        "boolean",
+						"description": i18n.T("Force immediate `agy server restart --force` when apply is true.", "当 apply 为 true 时立即执行 `agy server restart --force`。"),
+					},
+					"strict": map[string]any{
+						"type":        "boolean",
+						"description": i18n.T("Abort switching when apply is true if active agy CLI processes are detected.", "当 apply 为 true 且检测到活跃 agy CLI 进程时中止切号。"),
 					},
 				},
 				"additionalProperties": false,
@@ -487,16 +499,14 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 	case "account_switch":
 		var args struct {
 			Alias         string `json:"alias"`
-			RestartServer bool   `json:"restart_server"`
+			RestartServer *bool  `json:"restart_server"`
 			ForceRestart  bool   `json:"force_restart"`
+			Strict        bool   `json:"strict"`
 		}
 		if err := json.Unmarshal(rawArgs, &args); err != nil {
 			return errorResult(fmt.Errorf("invalid arguments: %w", err))
 		}
-		res, err := s.svc.Switch(ctx, args.Alias, service.SwitchOptions{
-			RestartServer: args.RestartServer,
-			ForceRestart:  args.ForceRestart,
-		})
+		res, err := s.svc.Switch(ctx, args.Alias, buildMCPSwitchOptions(args.RestartServer, args.ForceRestart, args.Strict))
 		if err != nil {
 			return errorResult(err)
 		}
@@ -517,7 +527,9 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 			MinQuota      int    `json:"min_quota"`
 			OnlyIfLow     bool   `json:"only_if_low"`
 			Apply         bool   `json:"apply"`
-			RestartServer bool   `json:"restart_server"`
+			RestartServer *bool  `json:"restart_server"`
+			ForceRestart  bool   `json:"force_restart"`
+			Strict        bool   `json:"strict"`
 		}
 		if len(rawArgs) > 0 {
 			if err := json.Unmarshal(rawArgs, &args); err != nil {
@@ -531,7 +543,7 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 				MinQuota:  args.MinQuota,
 				OnlyIfLow: args.OnlyIfLow,
 			},
-			service.SwitchOptions{RestartServer: args.RestartServer},
+			buildMCPSwitchOptions(args.RestartServer, args.ForceRestart, args.Strict),
 			!args.Apply,
 		)
 		if err != nil {
@@ -643,6 +655,23 @@ func (s *Server) dispatchTool(ctx context.Context, name string, rawArgs json.Raw
 	default:
 		return errorResult(fmt.Errorf("unknown tool %q", name))
 	}
+}
+
+func buildMCPSwitchOptions(restartServer *bool, forceRestart, strict bool) service.SwitchOptions {
+	if forceRestart {
+		return service.SwitchOptions{
+			RestartServer: true,
+			ForceRestart:  true,
+			Strict:        strict,
+		}
+	}
+	if restartServer == nil || *restartServer {
+		return service.SwitchOptions{
+			DeferRestart: true,
+			Strict:       strict,
+		}
+	}
+	return service.SwitchOptions{Strict: strict}
 }
 
 func jsonResult(v any) callToolResult {

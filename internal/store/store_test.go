@@ -2,10 +2,15 @@ package store
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
+	"agy-account/internal/crypto"
 	"agy-account/internal/keyring"
 )
 
@@ -255,5 +260,180 @@ func TestStoreEditPriorityAndDisableSorting(t *testing.T) {
 	}
 	if !accounts[2].Disabled || accounts[0].Priority != 10 || accounts[0].Note != "primary" {
 		t.Fatalf("unexpected metadata fields: %+v", accounts)
+	}
+}
+
+type mockKeyBackend struct {
+	available bool
+	getErr    error
+	setErr    error
+	items     map[string][]byte
+	mu        sync.Mutex
+}
+
+func (m *mockKeyBackend) Name() string    { return "mock-keyring" }
+func (m *mockKeyBackend) Available() bool { return m.available }
+func (m *mockKeyBackend) Get(_ context.Context, service, account string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.getErr != nil {
+		return nil, m.getErr
+	}
+	v, ok := m.items[service+"/"+account]
+	if !ok {
+		return nil, keyring.ErrNotFound
+	}
+	return append([]byte(nil), v...), nil
+}
+func (m *mockKeyBackend) Set(_ context.Context, service, account string, secret []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.setErr != nil {
+		return m.setErr
+	}
+	m.items[service+"/"+account] = append([]byte(nil), secret...)
+	return nil
+}
+func (m *mockKeyBackend) Delete(_ context.Context, service, account string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.items, service+"/"+account)
+	return nil
+}
+
+func TestStoreKeyringKeyProviderAndMigration(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	// 1. Fresh store with available keyring stores master key in keyring only (no encryption.key file).
+	dir1 := t.TempDir()
+	kr1 := &mockKeyBackend{available: true, items: map[string][]byte{}}
+	st1, err := Open(dir1)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	st1.KeyProvider = NewKeyringKeyProvider(dir1, kr1)
+
+	live := &keyring.LiveCredential{FileMirror: []byte(`{"email":"k@test","token":"tok"}`), FileFound: true}
+	if _, err := st1.Save("k1", "", "", live); err != nil {
+		t.Fatalf("Save with keyring: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dir1, keyFileName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no plaintext encryption.key on disk when keyring works, stat err=%v", err)
+	}
+	status1, err := st1.KeyStorageStatus(ctx)
+	if err != nil || status1.Mode != "os-keyring" || status1.KeyFileExists {
+		t.Fatalf("unexpected key storage status: %+v err=%v", status1, err)
+	}
+	snap1, err := st1.GetSnapshot("k1")
+	if err != nil || !bytes.Equal(snap1.FileMirror, live.FileMirror) {
+		t.Fatalf("GetSnapshot failed: err=%v snap=%+v", err, snap1)
+	}
+
+	// If keyring later becomes locked and no file fallback exists, fail closed without overwriting.
+	kr1.getErr = keyring.ErrKeyringLocked
+	if _, err := st1.GetSnapshot("k1"); !errors.Is(err, keyring.ErrKeyringLocked) {
+		t.Fatalf("expected ErrKeyringLocked when keyring locked, got: %v", err)
+	}
+
+	// 2. Legacy store with encryption.key auto-migrates key into OS keyring and deletes plaintext file.
+	dir2 := t.TempDir()
+	stLegacy, err := Open(dir2)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	if _, err := stLegacy.Save("legacy", "", "", live); err != nil {
+		t.Fatalf("Save legacy: %v", err)
+	}
+	legacyKeyPath := filepath.Join(dir2, keyFileName)
+	if _, err := os.Stat(legacyKeyPath); err != nil {
+		t.Fatalf("expected legacy encryption.key before migration: %v", err)
+	}
+
+	kr2 := &mockKeyBackend{available: true, items: map[string][]byte{}}
+	stLegacy.KeyProvider = NewKeyringKeyProvider(dir2, kr2)
+	snap2, err := stLegacy.GetSnapshot("legacy")
+	if err != nil || !bytes.Equal(snap2.FileMirror, live.FileMirror) {
+		t.Fatalf("migrated GetSnapshot failed: err=%v", err)
+	}
+	if _, err := os.Stat(legacyKeyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected legacy encryption.key removed after keyring migration, stat err=%v", err)
+	}
+
+	// 3. Fail closed if encrypted snapshots exist while key is missing everywhere.
+	dir3 := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir3, accountsDir), 0o700); err != nil {
+		t.Fatalf("mkdir accounts: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir3, accountsDir, "orphan.enc"), []byte("ciphertext"), 0o600); err != nil {
+		t.Fatalf("write orphan: %v", err)
+	}
+	if _, err := crypto.LoadOrCreateKey(filepath.Join(t.TempDir(), "unused")); err != nil {
+		t.Fatalf("crypto sanity: %v", err)
+	}
+	stOrphan, _ := Open(dir3)
+	stOrphan.KeyProvider = NewKeyringKeyProvider(dir3, &mockKeyBackend{available: true, items: map[string][]byte{}})
+	if _, err := stOrphan.Save("new", "", "", live); err == nil {
+		t.Fatal("expected error when encrypted snapshots exist without any master key")
+	}
+}
+
+func TestStoreConcurrentUpdatesPreserveAllChanges(t *testing.T) {
+	t.Parallel()
+
+	st, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	const n = 12
+	for i := 0; i < n; i++ {
+		alias := fmt.Sprintf("acct-%02d", i)
+		if _, err := st.Save(alias, "", "", &keyring.LiveCredential{
+			FileMirror: []byte(`{"token":"` + alias + `"}`),
+			FileFound:  true,
+		}); err != nil {
+			t.Fatalf("Save %s: %v", alias, err)
+		}
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, n*2)
+	for i := 0; i < n; i++ {
+		i := i
+		alias := fmt.Sprintf("acct-%02d", i)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			note := fmt.Sprintf("note-%02d", i)
+			if _, err := st.UpdateMeta(alias, MetaPatch{Note: &note}); err != nil {
+				errs <- err
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			if err := st.UpdateQuota(alias, &QuotaSnapshot{Summary: fmt.Sprintf("G:%d%%", i*5)}); err != nil {
+				errs <- err
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatalf("concurrent store update failed: %v", err)
+	}
+
+	accounts, _, err := st.List()
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(accounts) != n {
+		t.Fatalf("account count = %d, want %d", len(accounts), n)
+	}
+	for _, acc := range accounts {
+		if acc.Note == "" || acc.Quota == nil || acc.Quota.Summary == "" {
+			t.Fatalf("lost concurrent update on %s: %+v", acc.Alias, acc)
+		}
 	}
 }

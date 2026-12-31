@@ -18,12 +18,32 @@ import (
 	"agy-account/internal/store"
 )
 
+// serverController abstracts agy server & usage operations for testability.
+type serverController interface {
+	Usage(ctx context.Context, asJSON bool) (string, error)
+	ServerStatus(ctx context.Context) (*agy.ServerStatusResult, error)
+	ServerRestart(ctx context.Context, force bool) (string, error)
+	ServerRestartWait(ctx context.Context) (string, error)
+	StartDetachedServerRestartWait() (int, error)
+}
+
 // Service orchestrates account storage, OS credential sync, and agy CLI calls.
 type Service struct {
 	Store           *store.Store
 	Keyring         *keyring.Manager
 	Agy             *agy.Client
+	serverCtl       serverController
 	processDetector func(context.Context) ActiveProcessInfo
+}
+
+func (s *Service) agyController() serverController {
+	if s != nil && s.serverCtl != nil {
+		return s.serverCtl
+	}
+	if s != nil && s.Agy != nil {
+		return s.Agy
+	}
+	return nil
 }
 
 func (s *Service) detectActiveProcesses(ctx context.Context) ActiveProcessInfo {
@@ -65,6 +85,7 @@ type StatusResult struct {
 	LiveFingerprint    string                  `json:"live_fingerprint,omitempty"`
 	LiveEmail          string                  `json:"live_email,omitempty"`
 	SavedCount         int                     `json:"saved_count"`
+	KeyStorage         string                  `json:"key_storage,omitempty"`
 	LoginStatus        *agy.LoginStatusResult  `json:"login_status,omitempty"`
 	ServerStatus       *agy.ServerStatusResult `json:"server_status,omitempty"`
 	Warnings           []string                `json:"warnings"`
@@ -74,20 +95,46 @@ type StatusResult struct {
 type SwitchOptions struct {
 	RestartServer bool
 	ForceRestart  bool
+	WaitRestart   bool
+	DeferRestart  bool
+	Strict        bool
 }
 
 // SwitchResult reports what changed during an account switch.
 type SwitchResult struct {
-	Alias           string              `json:"alias"`
-	Email           string              `json:"email,omitempty"`
-	BackfilledAlias string              `json:"backfilled_alias,omitempty"`
-	BackupPath      string              `json:"backup_path,omitempty"`
-	RolledBack      bool                `json:"rolled_back,omitempty"`
-	ActiveAgyPIDs   []int               `json:"active_agy_pids,omitempty"`
-	Sync            *keyring.SyncReport `json:"sync"`
-	ServerRestarted bool                `json:"server_restarted"`
-	RestartOutput   string              `json:"restart_output,omitempty"`
-	NextAction      string              `json:"next_action"`
+	Alias                  string              `json:"alias"`
+	Email                  string              `json:"email,omitempty"`
+	BackfilledAlias        string              `json:"backfilled_alias,omitempty"`
+	BackupPath             string              `json:"backup_path,omitempty"`
+	RolledBack             bool                `json:"rolled_back,omitempty"`
+	ActiveAgyPIDs          []int               `json:"active_agy_pids,omitempty"`
+	Sync                   *keyring.SyncReport `json:"sync"`
+	ServerRunning          bool                `json:"server_running"`
+	ServerRestarted        bool                `json:"server_restarted"`
+	ServerRestartScheduled bool                `json:"server_restart_scheduled,omitempty"`
+	ServerRestartPID       int                 `json:"server_restart_pid,omitempty"`
+	RestartOutput          string              `json:"restart_output,omitempty"`
+	NextAction             string              `json:"next_action"`
+}
+
+// UsageAllItem describes one account's quota refresh outcome during `usage --all`.
+type UsageAllItem struct {
+	Alias   string               `json:"alias"`
+	Email   string               `json:"email,omitempty"`
+	Summary string               `json:"summary,omitempty"`
+	Quota   *store.QuotaSnapshot `json:"quota,omitempty"`
+	Error   string               `json:"error,omitempty"`
+}
+
+// UsageAllResult summarizes batch quota refresh results across saved accounts.
+type UsageAllResult struct {
+	RestoredAlias string         `json:"restored_alias,omitempty"`
+	BackupPath    string         `json:"backup_path,omitempty"`
+	Total         int            `json:"total"`
+	Succeeded     int            `json:"succeeded"`
+	Failed        int            `json:"failed"`
+	Accounts      []UsageAllItem `json:"accounts"`
+	Warnings      []string       `json:"warnings,omitempty"`
 }
 
 // NextOptions configures selecting the next recommended account.
@@ -128,11 +175,15 @@ type NextResult struct {
 
 // RestoreBackupResult reports what happened during backup restoration.
 type RestoreBackupResult struct {
-	Backup     store.BackupInfo    `json:"backup"`
-	SavedAlias string              `json:"saved_alias,omitempty"`
-	BackupPath string              `json:"safety_backup_path,omitempty"`
-	Sync       *keyring.SyncReport `json:"sync"`
-	NextAction string              `json:"next_action"`
+	Backup                 store.BackupInfo    `json:"backup"`
+	SavedAlias             string              `json:"saved_alias,omitempty"`
+	BackupPath             string              `json:"safety_backup_path,omitempty"`
+	Sync                   *keyring.SyncReport `json:"sync"`
+	ServerRunning          bool                `json:"server_running"`
+	ServerRestarted        bool                `json:"server_restarted"`
+	ServerRestartScheduled bool                `json:"server_restart_scheduled,omitempty"`
+	ServerRestartPID       int                 `json:"server_restart_pid,omitempty"`
+	NextAction             string              `json:"next_action"`
 }
 
 // HandoffOptions configures generating a local coding-progress handoff summary.
@@ -174,6 +225,9 @@ func New() (*Service, error) {
 	km, err := keyring.NewManager()
 	if err != nil {
 		return nil, err
+	}
+	if km != nil && km.Backend != nil && km.Backend.Available() {
+		st.KeyProvider = store.NewKeyringKeyProvider(st.BaseDir, km.Backend)
 	}
 	return &Service{
 		Store:   st,
@@ -303,6 +357,15 @@ func (s *Service) Status(ctx context.Context) (*StatusResult, error) {
 		res.KeyringBackend = s.Keyring.Backend.Name()
 		res.KeyringAvailable = s.Keyring.Backend.Available()
 	}
+	if ks, ksErr := s.Store.KeyStorageStatus(ctx); ksErr == nil && ks != nil {
+		if ks.BackendName != "" && ks.Mode == "os-keyring" {
+			res.KeyStorage = ks.Mode + " (" + ks.BackendName + ")"
+		} else {
+			res.KeyStorage = ks.Mode
+		}
+	} else if ksErr != nil {
+		res.Warnings = append(res.Warnings, fmt.Sprintf("key storage status: %v", ksErr))
+	}
 
 	if live, warnings, err := s.Keyring.ReadLive(ctx); err == nil {
 		res.Warnings = append(res.Warnings, warnings...)
@@ -341,6 +404,16 @@ func (s *Service) Status(ctx context.Context) (*StatusResult, error) {
 // Switch activates a saved account profile after creating an encrypted backup of the current live session
 // and auto-backfilling refreshed OAuth tokens into the previous account's snapshot when unambiguously matched.
 func (s *Service) Switch(ctx context.Context, alias string, opts SwitchOptions) (*SwitchResult, error) {
+	procInfo := s.detectActiveProcesses(ctx)
+	if opts.Strict && procInfo.Count > 0 {
+		return nil, errors.New(i18n.Tf(
+			"strict mode aborted switch: %d active agy process(es) detected (PIDs: %v); exit them first or omit --strict",
+			"严格模式已中止切号：检测到 %d 个活跃 agy 进程（PID: %v），请先退出后再切换（或去掉 --strict）",
+			procInfo.Count,
+			procInfo.PIDs,
+		))
+	}
+
 	snap, err := s.Store.GetSnapshot(alias)
 	if err != nil {
 		return nil, err
@@ -398,7 +471,7 @@ func (s *Service) Switch(ctx context.Context, alias string, opts SwitchOptions) 
 		),
 	}
 
-	if procInfo := s.detectActiveProcesses(ctx); procInfo.Count > 0 {
+	if procInfo.Count > 0 {
 		res.ActiveAgyPIDs = procInfo.PIDs
 		res.Sync.Warnings = append(res.Sync.Warnings, i18n.Tf(
 			"%d active agy process(es) detected (PIDs: %v); exit and reopen them so they do not overwrite refreshed tokens",
@@ -415,18 +488,14 @@ func (s *Service) Switch(ctx context.Context, alias string, opts SwitchOptions) 
 		}
 	}
 
-	if opts.RestartServer && s.Agy != nil {
-		out, restartErr := s.Agy.ServerRestart(ctx, opts.ForceRestart)
-		res.RestartOutput = out
-		if restartErr != nil {
-			res.Sync.Warnings = append(res.Sync.Warnings, fmt.Sprintf("agy server restart failed: %v", restartErr))
-		} else {
-			res.ServerRestarted = true
-			res.NextAction = i18n.T(
-				"Shared agy server restarted. Re-open any open agy TUI session to use the switched account.",
-				"已重启共享 agy server，请重新打开活跃的 agy 会话以使用切换后的账号。",
-			)
-		}
+	restartOutcome := s.applyServerRestart(ctx, opts, &res.Sync.Warnings)
+	res.ServerRunning = restartOutcome.Running
+	res.ServerRestarted = restartOutcome.Restarted
+	res.ServerRestartScheduled = restartOutcome.Scheduled
+	res.ServerRestartPID = restartOutcome.ScheduledPID
+	res.RestartOutput = restartOutcome.Output
+	if restartOutcome.NextAction != "" {
+		res.NextAction = restartOutcome.NextAction
 	}
 
 	return res, nil
@@ -534,10 +603,11 @@ func (s *Service) Continue(ctx context.Context, alias string, opts ContinueOptio
 
 // Usage queries `agy usage` and best-effort caches the parsed quota summary on the active/matched account.
 func (s *Service) Usage(ctx context.Context, asJSON bool) (string, *store.QuotaSnapshot, string, error) {
-	if s.Agy == nil {
+	ctl := s.agyController()
+	if ctl == nil {
 		return "", nil, "", errors.New("agy CLI client is not configured")
 	}
-	out, err := s.Agy.Usage(ctx, asJSON)
+	out, err := ctl.Usage(ctx, asJSON)
 	if err != nil {
 		return "", nil, "", err
 	}
@@ -552,6 +622,162 @@ func (s *Service) Usage(ctx context.Context, asJSON bool) (string, *store.QuotaS
 		_ = s.Store.UpdateQuota(owner, quota)
 	}
 	return out, quota, owner, nil
+}
+
+// UsageAll sequentially switches through all enabled saved accounts to refresh and cache
+// each account's quota via `agy usage --json`, then restores the original live credentials.
+func (s *Service) UsageAll(ctx context.Context, force bool) (*UsageAllResult, error) {
+	ctl := s.agyController()
+	if ctl == nil {
+		return nil, errors.New("agy CLI client is not configured")
+	}
+
+	procInfo := s.detectActiveProcesses(ctx)
+	if procInfo.Count > 0 && !force {
+		return nil, errors.New(i18n.Tf(
+			"%d active agy process(es) detected (PIDs: %v); exit them before running `usage --all` so credentials are not overwritten (or pass --force)",
+			"检测到 %d 个活跃 agy 进程（PID: %v）；运行 `usage --all` 需临时轮换凭据，请先退出活跃会话（或附加 --force）",
+			procInfo.Count,
+			procInfo.PIDs,
+		))
+	}
+
+	accounts, origActive, err := s.Store.List()
+	if err != nil {
+		return nil, err
+	}
+	enabled := make([]store.AccountMeta, 0, len(accounts))
+	for _, acc := range accounts {
+		if !acc.Disabled {
+			enabled = append(enabled, acc)
+		}
+	}
+	if len(enabled) == 0 {
+		return nil, errors.New(i18n.T(
+			"no enabled saved accounts found; save an account first with `agy-account save <alias>`",
+			"暂无已启用的保存账号，请先使用 `agy-account save <别名>` 保存账号",
+		))
+	}
+
+	var origLive *keyring.LiveCredential
+	var backupPath string
+	var restoredAlias string
+	if live, _, liveErr := s.Keyring.ReadLive(ctx); liveErr == nil {
+		origLive = live
+		meta := keyring.InspectMetadata(live.PrimaryPayload())
+		if matched, _ := s.Store.FindByFingerprint(meta.Fingerprint); matched != "" {
+			restoredAlias = matched
+			_, _ = s.tryBackfillLive(ctx, live, "")
+		} else {
+			restoredAlias = origActive
+		}
+		backupPath, err = s.Store.BackupLive("before-usage-all", live)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	res := &UsageAllResult{
+		RestoredAlias: restoredAlias,
+		BackupPath:    backupPath,
+		Total:         len(enabled),
+		Accounts:      make([]UsageAllItem, 0, len(enabled)),
+	}
+
+	defer func() {
+		restoreCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if origLive != nil {
+			if _, wErr := s.Keyring.WriteLive(restoreCtx, origLive); wErr != nil {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("restoring original credentials failed: %v", wErr))
+			}
+		} else {
+			_, _ = s.Keyring.ClearLive(restoreCtx)
+		}
+		if origActive != "" {
+			_ = s.Store.SetActive(origActive)
+		}
+	}()
+
+	now := time.Now().UTC()
+	for _, acc := range enabled {
+		if ctx.Err() != nil {
+			res.Accounts = append(res.Accounts, UsageAllItem{
+				Alias: acc.Alias,
+				Email: acc.Email,
+				Error: ctx.Err().Error(),
+			})
+			res.Failed++
+			continue
+		}
+
+		snap, snapErr := s.Store.GetSnapshot(acc.Alias)
+		if snapErr != nil {
+			res.Accounts = append(res.Accounts, UsageAllItem{
+				Alias: acc.Alias,
+				Email: acc.Email,
+				Error: snapErr.Error(),
+			})
+			res.Failed++
+			continue
+		}
+
+		if _, wErr := s.Keyring.WriteLive(ctx, &keyring.LiveCredential{
+			UnifiedSession:       snap.UnifiedSession,
+			UnifiedSessionMarker: snap.UnifiedSessionMarker,
+			UnifiedKeyring:       snap.UnifiedKeyring,
+			UnifiedToken:         snap.UnifiedToken,
+			KeyringSecret:        snap.KeyringSecret,
+			FileMirror:           snap.FileMirror,
+		}); wErr != nil {
+			res.Accounts = append(res.Accounts, UsageAllItem{
+				Alias: acc.Alias,
+				Email: acc.Email,
+				Error: wErr.Error(),
+			})
+			res.Failed++
+			continue
+		}
+
+		out, uErr := ctl.Usage(ctx, true)
+		if uErr != nil {
+			res.Accounts = append(res.Accounts, UsageAllItem{
+				Alias: acc.Alias,
+				Email: acc.Email,
+				Error: uErr.Error(),
+			})
+			res.Failed++
+			continue
+		}
+
+		quota, pErr := ParseQuotaOutput(out, now)
+		if pErr != nil || quota == nil {
+			msg := "could not parse quota output"
+			if pErr != nil {
+				msg = pErr.Error()
+			}
+			res.Accounts = append(res.Accounts, UsageAllItem{
+				Alias: acc.Alias,
+				Email: acc.Email,
+				Error: msg,
+			})
+			res.Failed++
+			continue
+		}
+
+		if uqErr := s.Store.UpdateQuota(acc.Alias, quota); uqErr != nil {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("updating quota cache for %q: %v", acc.Alias, uqErr))
+		}
+		res.Accounts = append(res.Accounts, UsageAllItem{
+			Alias:   acc.Alias,
+			Email:   acc.Email,
+			Summary: quota.Summary,
+			Quota:   quota,
+		})
+		res.Succeeded++
+	}
+
+	return res, nil
 }
 
 // SelectNext picks the best next enabled saved account based on priority, cached quota threshold, and LRU rotation.
@@ -799,22 +1025,119 @@ func (s *Service) RestoreBackup(ctx context.Context, target, saveAsAlias string,
 		}
 	}
 
-	if opts.RestartServer && s.Agy != nil {
-		if _, restartErr := s.Agy.ServerRestart(ctx, opts.ForceRestart); restartErr != nil {
-			syncReport.Warnings = append(syncReport.Warnings, fmt.Sprintf("agy server restart failed: %v", restartErr))
-		}
+	nextAction := i18n.T(
+		"Restart active agy CLI sessions (and run `agy server restart` if using the shared server) for the restored credentials to take effect.",
+		"请重启当前活跃的 agy CLI 会话（如使用共享后台服务请执行 `agy server restart`），恢复后的凭据即可生效。",
+	)
+	restartOutcome := s.applyServerRestart(ctx, opts, &syncReport.Warnings)
+	if restartOutcome.NextAction != "" {
+		nextAction = restartOutcome.NextAction
 	}
 
 	return &RestoreBackupResult{
-		Backup:     info,
-		SavedAlias: savedAlias,
-		BackupPath: safetyBackup,
-		Sync:       syncReport,
-		NextAction: i18n.T(
-			"Restart active agy CLI sessions (and run `agy server restart` if using the shared server) for the restored credentials to take effect.",
-			"请重启当前活跃的 agy CLI 会话（如使用共享后台服务请执行 `agy server restart`），恢复后的凭据即可生效。",
-		),
+		Backup:                 info,
+		SavedAlias:             savedAlias,
+		BackupPath:             safetyBackup,
+		Sync:                   syncReport,
+		ServerRunning:          restartOutcome.Running,
+		ServerRestarted:        restartOutcome.Restarted,
+		ServerRestartScheduled: restartOutcome.Scheduled,
+		ServerRestartPID:       restartOutcome.ScheduledPID,
+		NextAction:             nextAction,
 	}, nil
+}
+
+type restartServerOutcome struct {
+	Running      bool
+	Restarted    bool
+	Scheduled    bool
+	ScheduledPID int
+	Output       string
+	NextAction   string
+}
+
+func (s *Service) applyServerRestart(ctx context.Context, opts SwitchOptions, warnings *[]string) restartServerOutcome {
+	var outcome restartServerOutcome
+	if !opts.RestartServer && !opts.DeferRestart && !opts.ForceRestart && !opts.WaitRestart {
+		return outcome
+	}
+	ctl := s.agyController()
+	if ctl == nil {
+		return outcome
+	}
+
+	srvSt, srvErr := ctl.ServerStatus(ctx)
+	if srvErr == nil {
+		outcome.Running = srvSt.Running
+		if !srvSt.Running {
+			outcome.NextAction = i18n.T(
+				"No shared agy server is running; exit and reopen active agy CLI sessions to use the switched account.",
+				"当前未运行共享 agy server；请退出并重新打开活跃的 agy CLI 会话以使用切换后的账号。",
+			)
+			return outcome
+		}
+	}
+
+	switch {
+	case opts.ForceRestart:
+		out, err := ctl.ServerRestart(ctx, true)
+		outcome.Output = out
+		if err != nil {
+			*warnings = append(*warnings, fmt.Sprintf("agy server restart --force failed: %v", err))
+		} else {
+			outcome.Restarted = true
+			outcome.NextAction = i18n.T(
+				"Shared agy server restarted (--force). Re-open any open agy TUI session to use the switched account.",
+				"已强制重启共享 agy server，请重新打开活跃的 agy 会话以使用切换后的账号。",
+			)
+		}
+	case opts.DeferRestart:
+		if srvErr != nil {
+			*warnings = append(*warnings, fmt.Sprintf("skipping deferred server restart (status check failed: %v)", srvErr))
+			return outcome
+		}
+		pid, err := ctl.StartDetachedServerRestartWait()
+		if err != nil {
+			*warnings = append(*warnings, fmt.Sprintf("scheduling agy server restart --wait failed: %v", err))
+		} else {
+			outcome.Scheduled = true
+			outcome.ScheduledPID = pid
+			outcome.NextAction = i18n.T(
+				"Scheduled background `agy server restart --wait`: the shared server will restart automatically as soon as the current conversation turn finishes.",
+				"已在后台排期 `agy server restart --wait`：当前对话轮次结束后将自动重启共享 agy server。",
+			)
+		}
+	case opts.WaitRestart:
+		out, err := ctl.ServerRestartWait(ctx)
+		outcome.Output = out
+		if err != nil {
+			*warnings = append(*warnings, fmt.Sprintf("agy server restart --wait failed: %v", err))
+		} else {
+			outcome.Restarted = true
+			outcome.NextAction = i18n.T(
+				"Shared agy server restarted after waiting for active turns. Re-open any open agy TUI session if needed.",
+				"已等待活跃对话结束并重启共享 agy server，如需可重开 agy 会话。",
+			)
+		}
+	case opts.RestartServer:
+		out, err := ctl.ServerRestart(ctx, false)
+		outcome.Output = out
+		if err != nil {
+			*warnings = append(*warnings, i18n.Tf(
+				"agy server restart failed: %v (re-run with --force-restart or --wait-restart if conversations are active)",
+				"agy server restart 失败: %v（如有活跃对话可附加 --force-restart 或 --wait-restart）",
+				err,
+			))
+		} else {
+			outcome.Restarted = true
+			outcome.NextAction = i18n.T(
+				"Shared agy server restarted. Re-open any open agy TUI session to use the switched account.",
+				"已重启共享 agy server，请重新打开活跃的 agy 会话以使用切换后的账号。",
+			)
+		}
+	}
+
+	return outcome
 }
 
 // Export encrypts selected (or all) saved accounts into a passphrase-protected portable bundle.

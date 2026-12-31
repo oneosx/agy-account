@@ -68,6 +68,33 @@ func DefaultBrainDir() (string, error) {
 	return filepath.Join(home, ".gemini", "antigravity-cli", "brain"), nil
 }
 
+// DefaultBrainDirs resolves all existing Antigravity brain directories across CLI,
+// App, and IDE products (or AGY_BRAIN_DIR when explicitly set).
+func DefaultBrainDirs() ([]string, error) {
+	if custom := strings.TrimSpace(os.Getenv("AGY_BRAIN_DIR")); custom != "" {
+		return []string{custom}, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("resolving home directory: %w", err)
+	}
+	candidates := []string{
+		filepath.Join(home, ".gemini", "antigravity-cli", "brain"),
+		filepath.Join(home, ".gemini", "antigravity", "brain"),
+		filepath.Join(home, ".gemini", "antigravity-ide", "brain"),
+	}
+	existing := make([]string, 0, len(candidates))
+	for _, dir := range candidates {
+		if info, statErr := os.Stat(dir); statErr == nil && info.IsDir() {
+			existing = append(existing, dir)
+		}
+	}
+	if len(existing) == 0 {
+		return []string{candidates[0]}, nil
+	}
+	return existing, nil
+}
+
 // Generate creates a compact markdown handoff summary from local git state and
 // the latest (or specified) agy conversation transcript.
 func Generate(ctx context.Context, opts Options) (*Result, error) {
@@ -84,10 +111,12 @@ func Generate(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	brainDir := strings.TrimSpace(opts.BrainDir)
-	if brainDir == "" {
+	var brainDirs []string
+	if strings.TrimSpace(opts.BrainDir) != "" {
+		brainDirs = []string{strings.TrimSpace(opts.BrainDir)}
+	} else {
 		var err error
-		brainDir, err = DefaultBrainDir()
+		brainDirs, err = DefaultBrainDirs()
 		if err != nil {
 			return nil, err
 		}
@@ -98,7 +127,7 @@ func Generate(ctx context.Context, opts Options) (*Result, error) {
 		maxMessages = defaultMaxMessages
 	}
 
-	convID, transcriptPath, err := resolveTranscript(brainDir, opts.ConversationID)
+	convID, transcriptPath, err := resolveTranscriptDirs(brainDirs, opts.ConversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -179,43 +208,46 @@ func Generate(ctx context.Context, opts Options) (*Result, error) {
 	}, nil
 }
 
-func resolveTranscript(brainDir, requestedID string) (string, string, error) {
+func resolveTranscriptDirs(brainDirs []string, requestedID string) (string, string, error) {
 	if strings.TrimSpace(requestedID) != "" {
 		id := filepath.Base(strings.TrimSpace(requestedID))
-		p := filepath.Join(brainDir, id, ".system_generated", "logs", "transcript.jsonl")
-		if _, err := os.Stat(p); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				return "", "", fmt.Errorf("transcript not found for conversation %q", id)
+		for _, brainDir := range brainDirs {
+			p := filepath.Join(brainDir, id, ".system_generated", "logs", "transcript.jsonl")
+			if _, err := os.Stat(p); err == nil {
+				return id, p, nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return "", "", err
 			}
-			return "", "", err
 		}
-		return id, p, nil
-	}
-
-	entries, err := os.ReadDir(brainDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", "", nil
-		}
-		return "", "", fmt.Errorf("reading brain dir %q: %w", brainDir, err)
+		return "", "", fmt.Errorf("transcript not found for conversation %q", id)
 	}
 
 	var latestID, latestPath string
 	var latestMod time.Time
 
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
+	for _, brainDir := range brainDirs {
+		entries, err := os.ReadDir(brainDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return "", "", fmt.Errorf("reading brain dir %q: %w", brainDir, err)
 		}
-		p := filepath.Join(brainDir, entry.Name(), ".system_generated", "logs", "transcript.jsonl")
-		info, statErr := os.Stat(p)
-		if statErr != nil || info.IsDir() {
-			continue
-		}
-		if latestPath == "" || info.ModTime().After(latestMod) {
-			latestID = entry.Name()
-			latestPath = p
-			latestMod = info.ModTime()
+
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			p := filepath.Join(brainDir, entry.Name(), ".system_generated", "logs", "transcript.jsonl")
+			info, statErr := os.Stat(p)
+			if statErr != nil || info.IsDir() {
+				continue
+			}
+			if latestPath == "" || info.ModTime().After(latestMod) {
+				latestID = entry.Name()
+				latestPath = p
+				latestMod = info.ModTime()
+			}
 		}
 	}
 

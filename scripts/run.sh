@@ -27,6 +27,18 @@ if command -v agy-account >/dev/null 2>&1; then
   exec agy-account "$@"
 fi
 
+# Auto-build on first invocation when installed directly from source with Go available.
+if [ -d "$PLUGIN_DIR/cmd/agy-account" ] && [ -f "$PLUGIN_DIR/go.mod" ] && command -v go >/dev/null 2>&1; then
+  mkdir -p "$PLUGIN_DIR/bin"
+  TMP_BIN="${CANDIDATE_PLATFORM}.tmp.$$"
+  if (cd "$PLUGIN_DIR" && CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags="-s -w" -o "$TMP_BIN" ./cmd/agy-account) >/dev/null 2>&1; then
+    chmod 0755 "$TMP_BIN"
+    mv -f "$TMP_BIN" "$CANDIDATE_PLATFORM"
+    exec "$CANDIDATE_PLATFORM" "$@"
+  fi
+  rm -f "$TMP_BIN"
+fi
+
 # Keep hooks fail-open if binaries have not been built yet.
 if [ "${1:-}" = "hook" ]; then
   printf '{}\n'

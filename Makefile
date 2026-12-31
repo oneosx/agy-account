@@ -22,8 +22,8 @@ install-bin: build
 
 install-plugin: build-all
 	@mkdir -p $(PLUGIN_DIR)/bin
-	rm -rf $(PLUGIN_DIR)/skills
-	cp -R plugin.json mcp_config.json hooks.json skills scripts $(PLUGIN_DIR)/
+	rm -rf $(PLUGIN_DIR)/skills $(PLUGIN_DIR)/assets
+	cp -R plugin.json mcp_config.json hooks.json skills scripts assets $(PLUGIN_DIR)/
 	@for f in $(BIN_DIR)/*; do \
 		base=$$(basename "$$f"); \
 		cp "$$f" "$(PLUGIN_DIR)/bin/$$base.tmp" && \

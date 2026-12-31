@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -93,32 +94,27 @@ func (d *darwinKeychain) Set(ctx context.Context, service, account string, secre
 	defer cancel()
 
 	secretStr := string(secret)
-	// Prefer `security -i` via stdin so the secret never appears in process argv.
-	if !strings.ContainsAny(secretStr, "\r\n") {
-		line := fmt.Sprintf(
+	// Always use `security -i` via stdin so secrets never appear in process argv.
+	// Use `-X <hex>` when the payload contains CR/LF or invalid UTF-8.
+	var line string
+	if !strings.ContainsAny(secretStr, "\r\n") && utf8ValidString(secretStr) {
+		line = fmt.Sprintf(
 			"add-generic-password -U -s %s -a %s -w %s\n",
 			quoteSecurityArg(service),
 			quoteSecurityArg(account),
 			quoteSecurityArg(secretStr),
 		)
-		cmd := exec.CommandContext(ctx, securityBin, "-i")
-		cmd.Stdin = strings.NewReader(line)
-		out, err := cmd.CombinedOutput()
-		if err != nil {
-			return wrapDarwinKeychainError("security add-generic-password", ctx, err, strings.TrimSpace(string(out)))
-		}
-		return nil
+	} else {
+		line = fmt.Sprintf(
+			"add-generic-password -U -s %s -a %s -X %s\n",
+			quoteSecurityArg(service),
+			quoteSecurityArg(account),
+			quoteSecurityArg(hex.EncodeToString(secret)),
+		)
 	}
 
-	cmd := exec.CommandContext(
-		ctx,
-		securityBin,
-		"add-generic-password",
-		"-U",
-		"-s", service,
-		"-a", account,
-		"-w", secretStr,
-	)
+	cmd := exec.CommandContext(ctx, securityBin, "-i")
+	cmd.Stdin = strings.NewReader(line)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		return wrapDarwinKeychainError("security add-generic-password", ctx, err, strings.TrimSpace(string(out)))
@@ -177,6 +173,10 @@ func quoteSecurityArg(s string) string {
 	escaped := strings.ReplaceAll(s, `\`, `\\`)
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 	return `"` + escaped + `"`
+}
+
+func utf8ValidString(s string) bool {
+	return utf8.ValidString(s)
 }
 
 func maybeDecodeHexJSON(raw []byte) ([]byte, bool) {

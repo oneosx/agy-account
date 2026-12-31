@@ -230,3 +230,28 @@ func (c *Client) ServerRestart(ctx context.Context, force bool) (string, error) 
 	}
 	return text, nil
 }
+
+// ServerRestartWait runs `agy server restart --wait`, blocking until active turns finish.
+func (c *Client) ServerRestartWait(ctx context.Context) (string, error) {
+	out, err := exec.CommandContext(ctx, c.Binary, "server", "restart", "--wait").CombinedOutput()
+	text := strings.TrimSpace(string(out))
+	if err != nil {
+		return text, fmt.Errorf("restarting agy server (--wait): %w (%s)", err, text)
+	}
+	return text, nil
+}
+
+// StartDetachedServerRestartWait launches `agy server restart --wait` in a detached background
+// session so an MCP call inside an active turn can schedule a safe restart without killing itself.
+func (c *Client) StartDetachedServerRestartWait() (int, error) {
+	cmd := exec.Command(c.Binary, "server", "restart", "--wait")
+	configureDetachedCmd(cmd)
+	if err := cmd.Start(); err != nil {
+		return 0, fmt.Errorf("starting detached agy server restart --wait: %w", err)
+	}
+	pid := cmd.Process.Pid
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return pid, nil
+}

@@ -1,0 +1,37 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: Run tests
+        run: go test -v -race ./...
+      - name: Build release binaries and plugin bundle
+        run: |
+          ./scripts/build.sh
+          mkdir -p dist
+          cp bin/agy-account-linux-amd64 bin/agy-account-linux-arm64 bin/agy-account-darwin-amd64 bin/agy-account-darwin-arm64 dist/
+          STAGE="dist/agy-account"
+          mkdir -p "$STAGE/bin"
+          cp -R plugin.json mcp_config.json hooks.json skills scripts assets "$STAGE/"
+          cp bin/agy-account-linux-amd64 bin/agy-account-linux-arm64 bin/agy-account-darwin-amd64 bin/agy-account-darwin-arm64 "$STAGE/bin/"
+          (cd dist && zip -rq "agy-account-plugin-${GITHUB_REF_NAME}.zip" agy-account)
+          rm -rf "$STAGE"
+          (cd dist && sha256sum * > checksums.txt)
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

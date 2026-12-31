@@ -4,9 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -75,16 +73,61 @@ func (s *Service) Doctor(ctx context.Context) (*DoctorReport, error) {
 		})
 	}
 
-	// 2. Store directory & encryption key permissions
-	keyPath := filepath.Join(s.Store.BaseDir, "encryption.key")
-	if info, err := os.Stat(keyPath); err == nil {
-		perm := info.Mode().Perm()
-		if perm&0o077 != 0 {
+	// 2. Store directory & encryption master key storage / permissions
+	keyStatus, keyErr := s.Store.KeyStorageStatus(ctx)
+	switch {
+	case keyErr != nil:
+		if keyring.IsKeyringLocked(keyErr) {
+			hint := i18n.T(
+				"Unlock gnome-keyring/KWallet or set AGY_ACCOUNT_KEY_BACKEND=file on headless machines.",
+				"请解锁钥匙串，或在无桌面环境下设置 AGY_ACCOUNT_KEY_BACKEND=file。",
+			)
+			if runtime.GOOS == "darwin" {
+				hint = i18n.T(
+					"Run `security unlock-keychain ~/Library/Keychains/login.keychain-db` in SSH sessions to unlock the master key.",
+					"在 macOS SSH 会话下请先执行 `security unlock-keychain ~/Library/Keychains/login.keychain-db` 以解锁主密钥。",
+				)
+			}
 			add(DoctorCheck{
 				Name:    "store_permissions",
 				Status:  "warn",
-				Message: i18n.Tf("encryption key %s has mode %04o (expected 0600)", "加密密钥 %s 权限为 %04o（建议 0600）", keyPath, perm),
-				Hint:    fmt.Sprintf("chmod 600 %s", keyPath),
+				Message: i18n.Tf("master encryption key in keyring is locked (%v)", "钥匙串中的加密主密钥处于锁定状态（%v）", keyErr),
+				Hint:    hint,
+			})
+		} else {
+			add(DoctorCheck{
+				Name:    "store_permissions",
+				Status:  "error",
+				Message: i18n.Tf("cannot inspect master key storage: %v", "无法检查主密钥存储状态: %v", keyErr),
+			})
+		}
+	case keyStatus.Mode == "os-keyring":
+		msg := i18n.Tf(
+			"master key stored in OS keyring (%s); store %s",
+			"主密钥已安全托管于系统钥匙串（%s）；存储目录 %s",
+			keyStatus.BackendName,
+			s.Store.BaseDir,
+		)
+		if keyStatus.KeyFileExists {
+			add(DoctorCheck{
+				Name:    "store_permissions",
+				Status:  "warn",
+				Message: i18n.Tf("%s; legacy plaintext key file %s still exists (auto-cleans on next store access)", "%s；仍残留旧版明文密钥文件 %s（下次读写存储时将自动清理）", msg, keyStatus.KeyPath),
+			})
+		} else {
+			add(DoctorCheck{
+				Name:    "store_permissions",
+				Status:  "ok",
+				Message: msg,
+			})
+		}
+	case keyStatus.Mode == "file":
+		if keyStatus.KeyFileMode&0o077 != 0 {
+			add(DoctorCheck{
+				Name:    "store_permissions",
+				Status:  "warn",
+				Message: i18n.Tf("encryption key %s has mode %04o (expected 0600)", "加密密钥 %s 权限为 %04o（建议 0600）", keyStatus.KeyPath, keyStatus.KeyFileMode),
+				Hint:    fmt.Sprintf("chmod 600 %s", keyStatus.KeyPath),
 			})
 		} else {
 			add(DoctorCheck{
@@ -93,17 +136,11 @@ func (s *Service) Doctor(ctx context.Context) (*DoctorReport, error) {
 				Message: i18n.Tf("store %s and encryption key permissions are 0600", "存储目录 %s 及密钥权限正常 (0600)", s.Store.BaseDir),
 			})
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
+	default:
 		add(DoctorCheck{
 			Name:    "store_permissions",
 			Status:  "ok",
 			Message: i18n.Tf("store %s not initialized yet (will be created on first save)", "存储目录 %s 尚未初始化（首次保存账号时自动创建）", s.Store.BaseDir),
-		})
-	} else {
-		add(DoctorCheck{
-			Name:    "store_permissions",
-			Status:  "error",
-			Message: i18n.Tf("cannot stat encryption key %s: %v", "无法访问加密密钥 %s: %v", keyPath, err),
 		})
 	}
 

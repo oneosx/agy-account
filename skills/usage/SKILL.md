@@ -12,5 +12,6 @@ Reply in Simplified Chinese when the user writes in Chinese or system locale is 
 ## Steps
 
 1. If the user asks for local/offline statistics (`stats`), call MCP tool `account_stats` (default `days: 7`, or `0` for all time).
-2. Otherwise call MCP tool `account_usage` (which runs official `agy usage --json` and automatically caches the quota summary onto the active account).
-3. Present remaining percentages and reset times cleanly by model group (Gemini Models vs Claude/GPT models), and suggest `/agy-account:next` if any group is exhausted.
+2. If the user asks to batch-refresh all saved accounts (`usage --all`), inform them that batch rotation must be run in a standalone terminal after closing active `agy` sessions: `agy-account usage --all`.
+3. Otherwise call MCP tool `account_usage` (which runs official `agy usage --json` and automatically caches the quota summary onto the active account).
+4. Present remaining percentages and reset times cleanly by model group (Gemini Models vs Claude/GPT models), and suggest `/agy-account:next` if any group is exhausted.

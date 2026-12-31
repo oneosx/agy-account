@@ -21,6 +21,8 @@ Present a concise quick-reference of `agy-account` capabilities:
   - `/agy-account:help` — Show this guide.
 - **Standalone Terminal Commands**:
   - `agy-account login <alias> [--no-browser]` — Sign in to a new account via interactive OAuth and save it.
+  - `agy-account switch <alias>` / `agy-account next` — Switch credentials and automatically restart the running `agy server` (`--no-restart` to skip, `--strict` to abort if active sessions exist).
+  - `agy-account usage --all` — Serially refresh cached quota for all enabled accounts and restore original credentials.
   - `agy-account continue [alias|--next] [--handoff] [--model <m>]` — Switch, restart `agy server`, and resume coding.
   - `agy-account export <file>` / `agy-account import <file> [--overwrite]` — Cross-machine AES-256-GCM encrypted bundle migration.
   - `agy-account backup list` / `agy-account backup restore latest` — Manage encrypted pre-switch backups.

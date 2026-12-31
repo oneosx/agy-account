@@ -3,6 +3,7 @@ package service
 import (
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -495,5 +496,231 @@ func TestDoctorDetectsLockedKeyringAndCustomDirCollision(t *testing.T) {
 	}
 	if !foundIsolation {
 		t.Fatalf("expected profile_slot_isolation warning for PID 202, got %+v", report.Checks)
+	}
+}
+
+type fakeServerController struct {
+	running          bool
+	restartCalls     int
+	forceCalls       int
+	waitCalls        int
+	detachedPID      int
+	detachedCalls    int
+	usageOutputs     []string
+	usageCallIndex   int
+	restartErr       error
+	serverStatusErr  error
+}
+
+func (f *fakeServerController) Usage(_ context.Context, _ bool) (string, error) {
+	if f.usageCallIndex >= len(f.usageOutputs) {
+		return "", errors.New("unexpected usage call")
+	}
+	out := f.usageOutputs[f.usageCallIndex]
+	f.usageCallIndex++
+	return out, nil
+}
+func (f *fakeServerController) ServerStatus(_ context.Context) (*agy.ServerStatusResult, error) {
+	if f.serverStatusErr != nil {
+		return nil, f.serverStatusErr
+	}
+	return &agy.ServerStatusResult{Running: f.running, Output: "mock"}, nil
+}
+func (f *fakeServerController) ServerRestart(_ context.Context, force bool) (string, error) {
+	f.restartCalls++
+	if force {
+		f.forceCalls++
+	}
+	return "restarted", f.restartErr
+}
+func (f *fakeServerController) ServerRestartWait(_ context.Context) (string, error) {
+	f.waitCalls++
+	return "restarted-after-wait", f.restartErr
+}
+func (f *fakeServerController) StartDetachedServerRestartWait() (int, error) {
+	f.detachedCalls++
+	if f.detachedPID == 0 {
+		f.detachedPID = 43210
+	}
+	return f.detachedPID, nil
+}
+
+func TestSwitchAutoRestartModesAndStrictGuard(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "store"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	mgr := &keyring.Manager{
+		Backend:   &fakeBackend{},
+		Service:   keyring.DefaultService,
+		Account:   keyring.DefaultAccount,
+		TokenFile: filepath.Join(tmp, "token"),
+	}
+	if _, err := st.Save("work", "", "", &keyring.LiveCredential{
+		FileMirror: []byte(`{"email":"work@test","token":"t-work"}`),
+		FileFound:  true,
+	}); err != nil {
+		t.Fatalf("Save work: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Strict mode aborts when active processes exist.
+	ctl := &fakeServerController{running: true}
+	svcStrict := &Service{
+		Store:     st,
+		Keyring:   mgr,
+		serverCtl: ctl,
+		processDetector: func(context.Context) ActiveProcessInfo {
+			return ActiveProcessInfo{Count: 1, PIDs: []int{999}}
+		},
+	}
+	if _, err := svcStrict.Switch(ctx, "work", SwitchOptions{Strict: true, RestartServer: true}); err == nil {
+		t.Fatal("expected strict switch to fail when active processes exist")
+	}
+
+	// 2. DeferRestart schedules background --wait when shared server is running.
+	svcDefer := &Service{Store: st, Keyring: mgr, serverCtl: ctl}
+	resDefer, err := svcDefer.Switch(ctx, "work", SwitchOptions{DeferRestart: true})
+	if err != nil {
+		t.Fatalf("Switch DeferRestart: %v", err)
+	}
+	if !resDefer.ServerRunning || !resDefer.ServerRestartScheduled || resDefer.ServerRestartPID != 43210 || ctl.detachedCalls != 1 {
+		t.Fatalf("unexpected deferred restart result: %+v ctl=%+v", resDefer, ctl)
+	}
+
+	// 3. When shared server is NOT running, RestartServer/DeferRestart safely skips without error.
+	ctlStopped := &fakeServerController{running: false}
+	svcStopped := &Service{Store: st, Keyring: mgr, serverCtl: ctlStopped}
+	resStopped, err := svcStopped.Switch(ctx, "work", SwitchOptions{RestartServer: true})
+	if err != nil {
+		t.Fatalf("Switch when server stopped: %v", err)
+	}
+	if resStopped.ServerRunning || resStopped.ServerRestarted || resStopped.ServerRestartScheduled || ctlStopped.restartCalls != 0 {
+		t.Fatalf("expected no restart calls when server inactive: %+v ctl=%+v", resStopped, ctlStopped)
+	}
+
+	// 4. Synchronous CLI restart when server is running.
+	ctlSync := &fakeServerController{running: true}
+	svcSync := &Service{Store: st, Keyring: mgr, serverCtl: ctlSync}
+	resSync, err := svcSync.Switch(ctx, "work", SwitchOptions{RestartServer: true})
+	if err != nil {
+		t.Fatalf("Switch sync restart: %v", err)
+	}
+	if !resSync.ServerRestarted || ctlSync.restartCalls != 1 {
+		t.Fatalf("expected synchronous server restart, got %+v ctl=%+v", resSync, ctlSync)
+	}
+}
+
+func TestUsageAllBatchRefreshAndRestore(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	st, err := store.Open(filepath.Join(tmp, "store"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	mgr := &keyring.Manager{
+		Backend:   &fakeBackend{},
+		Service:   keyring.DefaultService,
+		Account:   keyring.DefaultAccount,
+		TokenFile: filepath.Join(tmp, "token"),
+	}
+
+	origPayload := []byte(`{"email":"a@test","token":"tok-a"}`)
+	if _, err := st.Save("a", "", "", &keyring.LiveCredential{FileMirror: origPayload, FileFound: true}); err != nil {
+		t.Fatalf("Save a: %v", err)
+	}
+	if _, err := st.Save("b", "", "", &keyring.LiveCredential{FileMirror: []byte(`{"email":"b@test","token":"tok-b"}`), FileFound: true}); err != nil {
+		t.Fatalf("Save b: %v", err)
+	}
+	if _, err := st.Save("disabled-acct", "", "", &keyring.LiveCredential{FileMirror: []byte(`{"email":"d@test","token":"tok-d"}`), FileFound: true}); err != nil {
+		t.Fatalf("Save d: %v", err)
+	}
+	_, _ = st.SetDisabled("disabled-acct", true)
+	_ = st.SetActive("a")
+	_ = os.WriteFile(mgr.TokenFile, origPayload, 0o600)
+
+	ctl := &fakeServerController{
+		usageOutputs: []string{
+			`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.8,"reset_time":"2026-12-31T12:00:00Z"}]}]}}}`,
+			`{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.3,"reset_time":"2026-12-31T12:00:00Z"}]}]}}}`,
+		},
+	}
+	svc := &Service{
+		Store:     st,
+		Keyring:   mgr,
+		serverCtl: ctl,
+		processDetector: func(context.Context) ActiveProcessInfo {
+			return ActiveProcessInfo{Count: 0}
+		},
+	}
+
+	ctx := context.Background()
+	res, err := svc.UsageAll(ctx, false)
+	if err != nil {
+		t.Fatalf("UsageAll: %v", err)
+	}
+	if res.Total != 2 || res.Succeeded != 2 || res.Failed != 0 || res.RestoredAlias != "a" {
+		t.Fatalf("unexpected UsageAllResult: %+v", res)
+	}
+
+	// Original credential and active alias must be restored.
+	liveAfter, _, err := mgr.ReadLive(ctx)
+	if err != nil || !bytes.Equal(liveAfter.PrimaryPayload(), origPayload) {
+		t.Fatalf("original credential was not restored: err=%v payload=%q", err, liveAfter.PrimaryPayload())
+	}
+	accounts, active, err := st.List()
+	if err != nil || active != "a" {
+		t.Fatalf("active alias not restored: active=%q err=%v", active, err)
+	}
+	for _, acc := range accounts {
+		if acc.Alias == "a" && (acc.Quota == nil || acc.Quota.Summary != "G:80%") {
+			t.Fatalf("account a quota not cached: %+v", acc.Quota)
+		}
+		if acc.Alias == "b" && (acc.Quota == nil || acc.Quota.Summary != "G:30%") {
+			t.Fatalf("account b quota not cached: %+v", acc.Quota)
+		}
+	}
+
+	// Guard refuses when active agy processes exist without --force.
+	svc.processDetector = func(context.Context) ActiveProcessInfo {
+		return ActiveProcessInfo{Count: 1, PIDs: []int{555}}
+	}
+	if _, err := svc.UsageAll(ctx, false); err == nil {
+		t.Fatal("expected UsageAll without --force to refuse when active agy processes exist")
+	}
+}
+
+func TestCollectLocalStatsDirsDeduplicatesAcrossProducts(t *testing.T) {
+	t.Parallel()
+
+	now := time.Date(2026, 12, 31, 10, 0, 0, 0, time.UTC)
+	dirCLI := filepath.Join(t.TempDir(), "cli-brain")
+	dirIDE := filepath.Join(t.TempDir(), "ide-brain")
+
+	p1 := filepath.Join(dirCLI, "conv-shared", ".system_generated", "logs", "transcript.jsonl")
+	p2 := filepath.Join(dirIDE, "conv-shared", ".system_generated", "logs", "transcript.jsonl")
+	p3 := filepath.Join(dirIDE, "conv-ide-only", ".system_generated", "logs", "transcript.jsonl")
+	for _, p := range []string{p1, p2, p3} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+	}
+	_ = os.WriteFile(p1, []byte(`{"type":"USER_INPUT","created_at":"2026-12-31T09:00:00Z","content":"old"}`+"\n"), 0o600)
+	_ = os.WriteFile(p2, []byte(`{"type":"USER_INPUT","created_at":"2026-12-31T09:30:00Z","content":"newer"}`+"\n"), 0o600)
+	_ = os.WriteFile(p3, []byte(`{"type":"USER_INPUT","created_at":"2026-12-31T09:45:00Z","content":"ide"}`+"\n"), 0o600)
+	oldT := now.Add(-2 * time.Hour)
+	_ = os.Chtimes(p1, oldT, oldT)
+
+	rep, err := CollectLocalStatsDirs([]string{dirCLI, dirIDE}, 7, now)
+	if err != nil {
+		t.Fatalf("CollectLocalStatsDirs: %v", err)
+	}
+	if rep.TotalSessions != 2 || len(rep.BrainDirs) != 2 {
+		t.Fatalf("expected 2 deduplicated sessions across 2 brain dirs, got %+v", rep)
 	}
 }

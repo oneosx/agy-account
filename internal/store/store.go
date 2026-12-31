@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"agy-account/internal/crypto"
@@ -19,6 +21,7 @@ import (
 const (
 	keyFileName       = "encryption.key"
 	indexFileName     = "index.json"
+	lockFileName      = ".lock"
 	accountsDir       = "accounts"
 	backupsDir        = "backups"
 	DefaultMaxBackups = 20
@@ -126,7 +129,9 @@ type indexFile struct {
 
 // Store manages AES-256-GCM encrypted account snapshots and non-secret metadata.
 type Store struct {
-	BaseDir string
+	BaseDir     string
+	KeyProvider KeyProvider
+	mu          sync.Mutex
 }
 
 // DefaultBaseDir resolves the storage root, preferring AGY_ACCOUNT_HOME,
@@ -174,92 +179,103 @@ func (s *Store) Save(alias, email, note string, live *keyring.LiveCredential) (*
 		return nil, errors.New("cannot save empty live credential")
 	}
 
-	if err := s.ensureDirs(); err != nil {
-		return nil, err
-	}
-	key, err := crypto.LoadOrCreateKey(s.keyPath())
-	if err != nil {
-		return nil, err
-	}
-
-	metaInfo := keyring.InspectMetadata(live.PrimaryPayload())
-	resolvedEmail := strings.TrimSpace(email)
-	if resolvedEmail == "" {
-		resolvedEmail = metaInfo.Email
-	}
-
-	now := time.Now().UTC()
-	snap := AccountSnapshot{
-		Alias:                alias,
-		Email:                resolvedEmail,
-		UnifiedSession:       live.UnifiedSession,
-		UnifiedSessionMarker: live.UnifiedSessionMarker,
-		UnifiedKeyring:       live.UnifiedKeyring,
-		UnifiedToken:         live.UnifiedToken,
-		KeyringSecret:        live.KeyringSecret,
-		FileMirror:           live.FileMirror,
-		SavedAt:              now,
-	}
-	if err := s.writeEncrypted(s.accountPath(alias), key, snap); err != nil {
-		return nil, fmt.Errorf("saving encrypted snapshot for %q: %w", alias, err)
-	}
-
-	idx, err := s.loadIndex()
-	if err != nil {
-		return nil, err
-	}
-
 	var saved AccountMeta
-	updated := false
-	for i := range idx.Accounts {
-		if idx.Accounts[i].Alias != alias {
-			continue
+	err := s.withLock(true, func() error {
+		if err := s.ensureDirs(); err != nil {
+			return err
 		}
-		if resolvedEmail != "" {
-			idx.Accounts[i].Email = resolvedEmail
+		key, err := s.loadOrCreateKeyLocked()
+		if err != nil {
+			return err
 		}
-		if strings.TrimSpace(note) != "" {
-			idx.Accounts[i].Note = strings.TrimSpace(note)
-		}
-		idx.Accounts[i].Fingerprint = metaInfo.Fingerprint
-		idx.Accounts[i].UpdatedAt = now
-		idx.Accounts[i].LastUsedAt = now
-		saved = idx.Accounts[i]
-		updated = true
-		break
-	}
-	if !updated {
-		saved = AccountMeta{
-			Alias:       alias,
-			Email:       resolvedEmail,
-			Note:        strings.TrimSpace(note),
-			Fingerprint: metaInfo.Fingerprint,
-			CreatedAt:   now,
-			UpdatedAt:   now,
-			LastUsedAt:  now,
-		}
-		idx.Accounts = append(idx.Accounts, saved)
-	}
 
-	idx.ActiveAlias = alias
-	sortAccounts(idx.Accounts)
-	if err := s.saveIndex(idx); err != nil {
+		metaInfo := keyring.InspectMetadata(live.PrimaryPayload())
+		resolvedEmail := strings.TrimSpace(email)
+		if resolvedEmail == "" {
+			resolvedEmail = metaInfo.Email
+		}
+
+		now := time.Now().UTC()
+		snap := AccountSnapshot{
+			Alias:                alias,
+			Email:                resolvedEmail,
+			UnifiedSession:       live.UnifiedSession,
+			UnifiedSessionMarker: live.UnifiedSessionMarker,
+			UnifiedKeyring:       live.UnifiedKeyring,
+			UnifiedToken:         live.UnifiedToken,
+			KeyringSecret:        live.KeyringSecret,
+			FileMirror:           live.FileMirror,
+			SavedAt:              now,
+		}
+		if err := s.writeEncrypted(s.accountPath(alias), key, snap); err != nil {
+			return fmt.Errorf("saving encrypted snapshot for %q: %w", alias, err)
+		}
+
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
+		}
+
+		updated := false
+		for i := range idx.Accounts {
+			if idx.Accounts[i].Alias != alias {
+				continue
+			}
+			if resolvedEmail != "" {
+				idx.Accounts[i].Email = resolvedEmail
+			}
+			if strings.TrimSpace(note) != "" {
+				idx.Accounts[i].Note = strings.TrimSpace(note)
+			}
+			idx.Accounts[i].Fingerprint = metaInfo.Fingerprint
+			idx.Accounts[i].UpdatedAt = now
+			idx.Accounts[i].LastUsedAt = now
+			saved = idx.Accounts[i]
+			updated = true
+			break
+		}
+		if !updated {
+			saved = AccountMeta{
+				Alias:       alias,
+				Email:       resolvedEmail,
+				Note:        strings.TrimSpace(note),
+				Fingerprint: metaInfo.Fingerprint,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+				LastUsedAt:  now,
+			}
+			idx.Accounts = append(idx.Accounts, saved)
+		}
+
+		idx.ActiveAlias = alias
+		sortAccounts(idx.Accounts)
+		return s.saveIndex(idx)
+	})
+	if err != nil {
 		return nil, err
 	}
-
 	return &saved, nil
 }
 
 // List returns all saved accounts sorted by alias alongside the recorded active alias.
 func (s *Store) List() ([]AccountMeta, string, error) {
-	idx, err := s.loadIndex()
+	var accounts []AccountMeta
+	var activeAlias string
+	err := s.withLock(false, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
+		}
+		accounts = make([]AccountMeta, len(idx.Accounts))
+		copy(accounts, idx.Accounts)
+		sortAccounts(accounts)
+		activeAlias = idx.ActiveAlias
+		return nil
+	})
 	if err != nil {
 		return nil, "", err
 	}
-	accounts := make([]AccountMeta, len(idx.Accounts))
-	copy(accounts, idx.Accounts)
-	sortAccounts(accounts)
-	return accounts, idx.ActiveAlias, nil
+	return accounts, activeAlias, nil
 }
 
 // GetSnapshot loads and decrypts the credential snapshot for alias.
@@ -267,6 +283,19 @@ func (s *Store) GetSnapshot(alias string) (*AccountSnapshot, error) {
 	if err := ValidateAlias(alias); err != nil {
 		return nil, err
 	}
+	var snap *AccountSnapshot
+	err := s.withLock(false, func() error {
+		var err error
+		snap, err = s.getSnapshotLocked(alias)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return snap, nil
+}
+
+func (s *Store) getSnapshotLocked(alias string) (*AccountSnapshot, error) {
 	path := s.accountPath(alias)
 	ciphertext, err := os.ReadFile(path)
 	if err != nil {
@@ -276,7 +305,7 @@ func (s *Store) GetSnapshot(alias string) (*AccountSnapshot, error) {
 		return nil, fmt.Errorf("reading snapshot %q: %w", alias, err)
 	}
 
-	key, err := crypto.LoadOrCreateKey(s.keyPath())
+	key, err := s.loadOrCreateKeyLocked()
 	if err != nil {
 		return nil, err
 	}
@@ -297,34 +326,41 @@ func (s *Store) BackupLive(reason string, live *keyring.LiveCredential) (string,
 	if live == nil || len(live.PrimaryPayload()) == 0 {
 		return "", nil
 	}
-	if err := s.ensureDirs(); err != nil {
-		return "", err
-	}
-	key, err := crypto.LoadOrCreateKey(s.keyPath())
+	var backupPath string
+	err := s.withLock(true, func() error {
+		if err := s.ensureDirs(); err != nil {
+			return err
+		}
+		key, err := s.loadOrCreateKeyLocked()
+		if err != nil {
+			return err
+		}
+
+		safeReason := sanitizeReason(reason)
+		stamp := time.Now().UTC().Format("20060102T150405Z")
+		backupPath = filepath.Join(s.BaseDir, backupsDir, fmt.Sprintf("%s-%s.enc", stamp, safeReason))
+
+		meta := keyring.InspectMetadata(live.PrimaryPayload())
+		snap := AccountSnapshot{
+			Alias:                "backup-" + safeReason,
+			Email:                meta.Email,
+			UnifiedSession:       live.UnifiedSession,
+			UnifiedSessionMarker: live.UnifiedSessionMarker,
+			UnifiedKeyring:       live.UnifiedKeyring,
+			UnifiedToken:         live.UnifiedToken,
+			KeyringSecret:        live.KeyringSecret,
+			FileMirror:           live.FileMirror,
+			SavedAt:              time.Now().UTC(),
+		}
+		if err := s.writeEncrypted(backupPath, key, snap); err != nil {
+			return fmt.Errorf("writing encrypted backup: %w", err)
+		}
+		_ = s.pruneBackupsLocked(s.maxBackups())
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-
-	safeReason := sanitizeReason(reason)
-	stamp := time.Now().UTC().Format("20060102T150405Z")
-	backupPath := filepath.Join(s.BaseDir, backupsDir, fmt.Sprintf("%s-%s.enc", stamp, safeReason))
-
-	meta := keyring.InspectMetadata(live.PrimaryPayload())
-	snap := AccountSnapshot{
-		Alias:                "backup-" + safeReason,
-		Email:                meta.Email,
-		UnifiedSession:       live.UnifiedSession,
-		UnifiedSessionMarker: live.UnifiedSessionMarker,
-		UnifiedKeyring:       live.UnifiedKeyring,
-		UnifiedToken:         live.UnifiedToken,
-		KeyringSecret:        live.KeyringSecret,
-		FileMirror:           live.FileMirror,
-		SavedAt:              time.Now().UTC(),
-	}
-	if err := s.writeEncrypted(backupPath, key, snap); err != nil {
-		return "", fmt.Errorf("writing encrypted backup: %w", err)
-	}
-	_ = s.pruneBackups(s.maxBackups())
 	return backupPath, nil
 }
 
@@ -338,62 +374,66 @@ func (s *Store) Backfill(alias, email string, live *keyring.LiveCredential) (*Ac
 		return nil, errors.New("cannot backfill empty live credential")
 	}
 
-	idx, err := s.loadIndex()
-	if err != nil {
-		return nil, err
-	}
-	targetIdx := -1
-	for i := range idx.Accounts {
-		if idx.Accounts[i].Alias == alias {
-			targetIdx = i
-			break
+	var updated AccountMeta
+	err := s.withLock(true, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
 		}
-	}
-	if targetIdx < 0 {
-		return nil, fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
-	}
+		targetIdx := -1
+		for i := range idx.Accounts {
+			if idx.Accounts[i].Alias == alias {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
+		}
 
-	if err := s.ensureDirs(); err != nil {
-		return nil, err
-	}
-	key, err := crypto.LoadOrCreateKey(s.keyPath())
+		if err := s.ensureDirs(); err != nil {
+			return err
+		}
+		key, err := s.loadOrCreateKeyLocked()
+		if err != nil {
+			return err
+		}
+
+		metaInfo := keyring.InspectMetadata(live.PrimaryPayload())
+		resolvedEmail := strings.TrimSpace(email)
+		if resolvedEmail == "" {
+			resolvedEmail = metaInfo.Email
+		}
+		if resolvedEmail == "" {
+			resolvedEmail = idx.Accounts[targetIdx].Email
+		}
+
+		now := time.Now().UTC()
+		snap := AccountSnapshot{
+			Alias:                alias,
+			Email:                resolvedEmail,
+			UnifiedSession:       live.UnifiedSession,
+			UnifiedSessionMarker: live.UnifiedSessionMarker,
+			UnifiedKeyring:       live.UnifiedKeyring,
+			UnifiedToken:         live.UnifiedToken,
+			KeyringSecret:        live.KeyringSecret,
+			FileMirror:           live.FileMirror,
+			SavedAt:              now,
+		}
+		if err := s.writeEncrypted(s.accountPath(alias), key, snap); err != nil {
+			return fmt.Errorf("backfilling encrypted snapshot for %q: %w", alias, err)
+		}
+
+		if resolvedEmail != "" {
+			idx.Accounts[targetIdx].Email = resolvedEmail
+		}
+		idx.Accounts[targetIdx].Fingerprint = metaInfo.Fingerprint
+		idx.Accounts[targetIdx].UpdatedAt = now
+		updated = idx.Accounts[targetIdx]
+
+		return s.saveIndex(idx)
+	})
 	if err != nil {
-		return nil, err
-	}
-
-	metaInfo := keyring.InspectMetadata(live.PrimaryPayload())
-	resolvedEmail := strings.TrimSpace(email)
-	if resolvedEmail == "" {
-		resolvedEmail = metaInfo.Email
-	}
-	if resolvedEmail == "" {
-		resolvedEmail = idx.Accounts[targetIdx].Email
-	}
-
-	now := time.Now().UTC()
-	snap := AccountSnapshot{
-		Alias:                alias,
-		Email:                resolvedEmail,
-		UnifiedSession:       live.UnifiedSession,
-		UnifiedSessionMarker: live.UnifiedSessionMarker,
-		UnifiedKeyring:       live.UnifiedKeyring,
-		UnifiedToken:         live.UnifiedToken,
-		KeyringSecret:        live.KeyringSecret,
-		FileMirror:           live.FileMirror,
-		SavedAt:              now,
-	}
-	if err := s.writeEncrypted(s.accountPath(alias), key, snap); err != nil {
-		return nil, fmt.Errorf("backfilling encrypted snapshot for %q: %w", alias, err)
-	}
-
-	if resolvedEmail != "" {
-		idx.Accounts[targetIdx].Email = resolvedEmail
-	}
-	idx.Accounts[targetIdx].Fingerprint = metaInfo.Fingerprint
-	idx.Accounts[targetIdx].UpdatedAt = now
-	updated := idx.Accounts[targetIdx]
-
-	if err := s.saveIndex(idx); err != nil {
 		return nil, err
 	}
 	return &updated, nil
@@ -407,26 +447,28 @@ func (s *Store) UpdateQuota(alias string, quota *QuotaSnapshot) error {
 	if quota == nil {
 		return nil
 	}
-	idx, err := s.loadIndex()
-	if err != nil {
-		return err
-	}
-	found := false
-	for i := range idx.Accounts {
-		if idx.Accounts[i].Alias == alias {
-			qCopy := *quota
-			if len(quota.Buckets) > 0 {
-				qCopy.Buckets = append([]QuotaBucket(nil), quota.Buckets...)
-			}
-			idx.Accounts[i].Quota = &qCopy
-			found = true
-			break
+	return s.withLock(true, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
 		}
-	}
-	if !found {
-		return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
-	}
-	return s.saveIndex(idx)
+		found := false
+		for i := range idx.Accounts {
+			if idx.Accounts[i].Alias == alias {
+				qCopy := *quota
+				if len(quota.Buckets) > 0 {
+					qCopy.Buckets = append([]QuotaBucket(nil), quota.Buckets...)
+				}
+				idx.Accounts[i].Quota = &qCopy
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
+		}
+		return s.saveIndex(idx)
+	})
 }
 
 // UpdateMeta updates non-secret metadata (email, note, priority, disabled) on an existing account.
@@ -434,38 +476,42 @@ func (s *Store) UpdateMeta(alias string, patch MetaPatch) (*AccountMeta, error) 
 	if err := ValidateAlias(alias); err != nil {
 		return nil, err
 	}
-	idx, err := s.loadIndex()
-	if err != nil {
-		return nil, err
-	}
-	targetIdx := -1
-	for i := range idx.Accounts {
-		if idx.Accounts[i].Alias == alias {
-			targetIdx = i
-			break
+	var updated AccountMeta
+	err := s.withLock(true, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
 		}
-	}
-	if targetIdx < 0 {
-		return nil, fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
-	}
+		targetIdx := -1
+		for i := range idx.Accounts {
+			if idx.Accounts[i].Alias == alias {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
+		}
 
-	if patch.Email != nil {
-		idx.Accounts[targetIdx].Email = strings.TrimSpace(*patch.Email)
-	}
-	if patch.Note != nil {
-		idx.Accounts[targetIdx].Note = strings.TrimSpace(*patch.Note)
-	}
-	if patch.Priority != nil {
-		idx.Accounts[targetIdx].Priority = *patch.Priority
-	}
-	if patch.Disabled != nil {
-		idx.Accounts[targetIdx].Disabled = *patch.Disabled
-	}
-	idx.Accounts[targetIdx].UpdatedAt = time.Now().UTC()
+		if patch.Email != nil {
+			idx.Accounts[targetIdx].Email = strings.TrimSpace(*patch.Email)
+		}
+		if patch.Note != nil {
+			idx.Accounts[targetIdx].Note = strings.TrimSpace(*patch.Note)
+		}
+		if patch.Priority != nil {
+			idx.Accounts[targetIdx].Priority = *patch.Priority
+		}
+		if patch.Disabled != nil {
+			idx.Accounts[targetIdx].Disabled = *patch.Disabled
+		}
+		idx.Accounts[targetIdx].UpdatedAt = time.Now().UTC()
 
-	updated := idx.Accounts[targetIdx]
-	sortAccounts(idx.Accounts)
-	if err := s.saveIndex(idx); err != nil {
+		updated = idx.Accounts[targetIdx]
+		sortAccounts(idx.Accounts)
+		return s.saveIndex(idx)
+	})
+	if err != nil {
 		return nil, err
 	}
 	return &updated, nil
@@ -478,6 +524,19 @@ func (s *Store) SetDisabled(alias string, disabled bool) (*AccountMeta, error) {
 
 // ListBackups returns encrypted backup files sorted newest first.
 func (s *Store) ListBackups() ([]BackupInfo, error) {
+	var backups []BackupInfo
+	err := s.withLock(false, func() error {
+		var err error
+		backups, err = s.listBackupsLocked()
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return backups, nil
+}
+
+func (s *Store) listBackupsLocked() ([]BackupInfo, error) {
 	dir := filepath.Join(s.BaseDir, backupsDir)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -519,35 +578,40 @@ func (s *Store) ListBackups() ([]BackupInfo, error) {
 // GetBackupSnapshot decrypts a backup selected by filename, "latest", or full path within backups/.
 func (s *Store) GetBackupSnapshot(target string) (*AccountSnapshot, BackupInfo, error) {
 	target = strings.TrimSpace(target)
-	if target == "" || target == "latest" {
-		backups, err := s.ListBackups()
+	var snap *AccountSnapshot
+	var info BackupInfo
+	err := s.withLock(false, func() error {
+		backups, err := s.listBackupsLocked()
 		if err != nil {
-			return nil, BackupInfo{}, err
+			return err
 		}
-		if len(backups) == 0 {
-			return nil, BackupInfo{}, errors.New("no backups found")
+		if target == "" || target == "latest" {
+			if len(backups) == 0 {
+				return errors.New("no backups found")
+			}
+			snap, info, err = s.readBackupFileLocked(backups[0])
+			return err
 		}
-		return s.readBackupFile(backups[0])
-	}
-
-	backups, err := s.ListBackups()
+		for _, b := range backups {
+			if b.Name == target || b.Path == target {
+				snap, info, err = s.readBackupFileLocked(b)
+				return err
+			}
+		}
+		return fmt.Errorf("backup %q not found", target)
+	})
 	if err != nil {
-		return nil, BackupInfo{}, err
+		return nil, info, err
 	}
-	for _, b := range backups {
-		if b.Name == target || b.Path == target {
-			return s.readBackupFile(b)
-		}
-	}
-	return nil, BackupInfo{}, fmt.Errorf("backup %q not found", target)
+	return snap, info, nil
 }
 
-func (s *Store) readBackupFile(info BackupInfo) (*AccountSnapshot, BackupInfo, error) {
+func (s *Store) readBackupFileLocked(info BackupInfo) (*AccountSnapshot, BackupInfo, error) {
 	ciphertext, err := os.ReadFile(info.Path)
 	if err != nil {
 		return nil, info, fmt.Errorf("reading backup %q: %w", info.Name, err)
 	}
-	key, err := crypto.LoadOrCreateKey(s.keyPath())
+	key, err := s.loadOrCreateKeyLocked()
 	if err != nil {
 		return nil, info, err
 	}
@@ -571,11 +635,11 @@ func (s *Store) maxBackups() int {
 	return DefaultMaxBackups
 }
 
-func (s *Store) pruneBackups(keep int) error {
+func (s *Store) pruneBackupsLocked(keep int) error {
 	if keep <= 0 {
 		return nil
 	}
-	backups, err := s.ListBackups()
+	backups, err := s.listBackupsLocked()
 	if err != nil || len(backups) <= keep {
 		return err
 	}
@@ -587,70 +651,79 @@ func (s *Store) pruneBackups(keep int) error {
 
 // Export encrypts the selected (or all) accounts into a portable passphrase-protected bundle.
 func (s *Store) Export(aliases []string, passphrase string) ([]byte, *ExportSummary, error) {
-	idx, err := s.loadIndex()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	filter := map[string]bool{}
-	for _, a := range aliases {
-		a = strings.TrimSpace(a)
-		if a != "" {
-			filter[a] = true
+	var sealed []byte
+	var summary *ExportSummary
+	err := s.withLock(false, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
 		}
-	}
 
-	metaByAlias := make(map[string]AccountMeta, len(idx.Accounts))
-	for _, acc := range idx.Accounts {
-		metaByAlias[acc.Alias] = acc
-	}
-	if len(filter) > 0 {
-		for alias := range filter {
-			if _, ok := metaByAlias[alias]; !ok {
-				return nil, nil, fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
+		filter := map[string]bool{}
+		for _, a := range aliases {
+			a = strings.TrimSpace(a)
+			if a != "" {
+				filter[a] = true
 			}
 		}
-	}
 
-	bundle := ExportBundle{
-		Version:    1,
-		ExportedAt: time.Now().UTC(),
-		Accounts:   make([]ExportedAccount, 0, len(idx.Accounts)),
-	}
-	exportedAliases := make([]string, 0, len(idx.Accounts))
-
-	sortAccounts(idx.Accounts)
-	for _, acc := range idx.Accounts {
-		if len(filter) > 0 && !filter[acc.Alias] {
-			continue
+		metaByAlias := make(map[string]AccountMeta, len(idx.Accounts))
+		for _, acc := range idx.Accounts {
+			metaByAlias[acc.Alias] = acc
 		}
-		snap, err := s.GetSnapshot(acc.Alias)
+		if len(filter) > 0 {
+			for alias := range filter {
+				if _, ok := metaByAlias[alias]; !ok {
+					return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
+				}
+			}
+		}
+
+		bundle := ExportBundle{
+			Version:    1,
+			ExportedAt: time.Now().UTC(),
+			Accounts:   make([]ExportedAccount, 0, len(idx.Accounts)),
+		}
+		exportedAliases := make([]string, 0, len(idx.Accounts))
+
+		sortAccounts(idx.Accounts)
+		for _, acc := range idx.Accounts {
+			if len(filter) > 0 && !filter[acc.Alias] {
+				continue
+			}
+			snap, err := s.getSnapshotLocked(acc.Alias)
+			if err != nil {
+				return err
+			}
+			bundle.Accounts = append(bundle.Accounts, ExportedAccount{
+				Meta:     acc,
+				Snapshot: *snap,
+			})
+			exportedAliases = append(exportedAliases, acc.Alias)
+		}
+		if len(bundle.Accounts) == 0 {
+			return errors.New("no accounts available to export")
+		}
+
+		plaintext, err := json.Marshal(bundle)
 		if err != nil {
-			return nil, nil, err
+			return fmt.Errorf("marshaling export bundle: %w", err)
 		}
-		bundle.Accounts = append(bundle.Accounts, ExportedAccount{
-			Meta:     acc,
-			Snapshot: *snap,
-		})
-		exportedAliases = append(exportedAliases, acc.Alias)
-	}
-	if len(bundle.Accounts) == 0 {
-		return nil, nil, errors.New("no accounts available to export")
-	}
+		sealed, err = crypto.EncryptWithPassphrase(passphrase, plaintext)
+		if err != nil {
+			return err
+		}
 
-	plaintext, err := json.Marshal(bundle)
-	if err != nil {
-		return nil, nil, fmt.Errorf("marshaling export bundle: %w", err)
-	}
-	sealed, err := crypto.EncryptWithPassphrase(passphrase, plaintext)
+		summary = &ExportSummary{
+			Count:   len(exportedAliases),
+			Aliases: exportedAliases,
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, nil, err
 	}
-
-	return sealed, &ExportSummary{
-		Count:   len(exportedAliases),
-		Aliases: exportedAliases,
-	}, nil
+	return sealed, summary, nil
 }
 
 // Import decrypts a portable export bundle and re-encrypts accounts with the local store key.
@@ -668,69 +741,73 @@ func (s *Store) Import(data []byte, passphrase string, overwrite bool) (*ImportS
 		return nil, fmt.Errorf("unsupported export bundle version: %d", bundle.Version)
 	}
 
-	if err := s.ensureDirs(); err != nil {
-		return nil, err
-	}
-	key, err := crypto.LoadOrCreateKey(s.keyPath())
+	var summary *ImportSummary
+	err = s.withLock(true, func() error {
+		if err := s.ensureDirs(); err != nil {
+			return err
+		}
+		key, err := s.loadOrCreateKeyLocked()
+		if err != nil {
+			return err
+		}
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
+		}
+
+		existingPos := make(map[string]int, len(idx.Accounts))
+		for i, acc := range idx.Accounts {
+			existingPos[acc.Alias] = i
+		}
+
+		summary = &ImportSummary{
+			Imported: []string{},
+			Updated:  []string{},
+			Skipped:  []string{},
+		}
+
+		for _, item := range bundle.Accounts {
+			alias := strings.TrimSpace(item.Meta.Alias)
+			if alias == "" {
+				alias = strings.TrimSpace(item.Snapshot.Alias)
+			}
+			if err := ValidateAlias(alias); err != nil {
+				return fmt.Errorf("invalid alias in bundle: %w", err)
+			}
+
+			pos, exists := existingPos[alias]
+			if exists && !overwrite {
+				summary.Skipped = append(summary.Skipped, alias)
+				continue
+			}
+
+			snap := item.Snapshot
+			snap.Alias = alias
+			if err := s.writeEncrypted(s.accountPath(alias), key, snap); err != nil {
+				return fmt.Errorf("importing snapshot %q: %w", alias, err)
+			}
+
+			meta := item.Meta
+			meta.Alias = alias
+			if meta.CreatedAt.IsZero() {
+				meta.CreatedAt = time.Now().UTC()
+			}
+			meta.UpdatedAt = time.Now().UTC()
+
+			if exists {
+				idx.Accounts[pos] = meta
+				summary.Updated = append(summary.Updated, alias)
+			} else {
+				existingPos[alias] = len(idx.Accounts)
+				idx.Accounts = append(idx.Accounts, meta)
+				summary.Imported = append(summary.Imported, alias)
+			}
+		}
+
+		sortAccounts(idx.Accounts)
+		return s.saveIndex(idx)
+	})
 	if err != nil {
-		return nil, err
-	}
-	idx, err := s.loadIndex()
-	if err != nil {
-		return nil, err
-	}
-
-	existingPos := make(map[string]int, len(idx.Accounts))
-	for i, acc := range idx.Accounts {
-		existingPos[acc.Alias] = i
-	}
-
-	summary := &ImportSummary{
-		Imported: []string{},
-		Updated:  []string{},
-		Skipped:  []string{},
-	}
-
-	for _, item := range bundle.Accounts {
-		alias := strings.TrimSpace(item.Meta.Alias)
-		if alias == "" {
-			alias = strings.TrimSpace(item.Snapshot.Alias)
-		}
-		if err := ValidateAlias(alias); err != nil {
-			return nil, fmt.Errorf("invalid alias in bundle: %w", err)
-		}
-
-		pos, exists := existingPos[alias]
-		if exists && !overwrite {
-			summary.Skipped = append(summary.Skipped, alias)
-			continue
-		}
-
-		snap := item.Snapshot
-		snap.Alias = alias
-		if err := s.writeEncrypted(s.accountPath(alias), key, snap); err != nil {
-			return nil, fmt.Errorf("importing snapshot %q: %w", alias, err)
-		}
-
-		meta := item.Meta
-		meta.Alias = alias
-		if meta.CreatedAt.IsZero() {
-			meta.CreatedAt = time.Now().UTC()
-		}
-		meta.UpdatedAt = time.Now().UTC()
-
-		if exists {
-			idx.Accounts[pos] = meta
-			summary.Updated = append(summary.Updated, alias)
-		} else {
-			existingPos[alias] = len(idx.Accounts)
-			idx.Accounts = append(idx.Accounts, meta)
-			summary.Imported = append(summary.Imported, alias)
-		}
-	}
-
-	sortAccounts(idx.Accounts)
-	if err := s.saveIndex(idx); err != nil {
 		return nil, err
 	}
 	return summary, nil
@@ -738,24 +815,26 @@ func (s *Store) Import(data []byte, passphrase string, overwrite bool) (*ImportS
 
 // SetActive marks alias as the active profile and updates LastUsedAt.
 func (s *Store) SetActive(alias string) error {
-	idx, err := s.loadIndex()
-	if err != nil {
-		return err
-	}
-	found := false
-	now := time.Now().UTC()
-	for i := range idx.Accounts {
-		if idx.Accounts[i].Alias == alias {
-			idx.Accounts[i].LastUsedAt = now
-			found = true
-			break
+	return s.withLock(true, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
 		}
-	}
-	if !found {
-		return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
-	}
-	idx.ActiveAlias = alias
-	return s.saveIndex(idx)
+		found := false
+		now := time.Now().UTC()
+		for i := range idx.Accounts {
+			if idx.Accounts[i].Alias == alias {
+				idx.Accounts[i].LastUsedAt = now
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
+		}
+		idx.ActiveAlias = alias
+		return s.saveIndex(idx)
+	})
 }
 
 // Remove deletes an account's encrypted snapshot and metadata entry.
@@ -764,33 +843,35 @@ func (s *Store) Remove(alias string) error {
 		return err
 	}
 
-	idx, err := s.loadIndex()
-	if err != nil {
-		return err
-	}
-
-	remaining := make([]AccountMeta, 0, len(idx.Accounts))
-	found := false
-	for _, acc := range idx.Accounts {
-		if acc.Alias == alias {
-			found = true
-			continue
+	return s.withLock(true, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
 		}
-		remaining = append(remaining, acc)
-	}
-	if !found {
-		return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
-	}
 
-	if err := os.Remove(s.accountPath(alias)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("removing snapshot file: %w", err)
-	}
+		remaining := make([]AccountMeta, 0, len(idx.Accounts))
+		found := false
+		for _, acc := range idx.Accounts {
+			if acc.Alias == alias {
+				found = true
+				continue
+			}
+			remaining = append(remaining, acc)
+		}
+		if !found {
+			return fmt.Errorf("%w: %q", ErrAccountNotFound, alias)
+		}
 
-	idx.Accounts = remaining
-	if idx.ActiveAlias == alias {
-		idx.ActiveAlias = ""
-	}
-	return s.saveIndex(idx)
+		if err := os.Remove(s.accountPath(alias)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("removing snapshot file: %w", err)
+		}
+
+		idx.Accounts = remaining
+		if idx.ActiveAlias == alias {
+			idx.ActiveAlias = ""
+		}
+		return s.saveIndex(idx)
+	})
 }
 
 // Rename changes an account's alias in both the encrypted snapshot file and metadata index.
@@ -805,35 +886,37 @@ func (s *Store) Rename(oldAlias, newAlias string) error {
 		return nil
 	}
 
-	idx, err := s.loadIndex()
-	if err != nil {
-		return err
-	}
-
-	targetIdx := -1
-	for i, acc := range idx.Accounts {
-		if acc.Alias == newAlias {
-			return fmt.Errorf("%w: %q", ErrAccountExists, newAlias)
+	return s.withLock(true, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
 		}
-		if acc.Alias == oldAlias {
-			targetIdx = i
+
+		targetIdx := -1
+		for i, acc := range idx.Accounts {
+			if acc.Alias == newAlias {
+				return fmt.Errorf("%w: %q", ErrAccountExists, newAlias)
+			}
+			if acc.Alias == oldAlias {
+				targetIdx = i
+			}
 		}
-	}
-	if targetIdx < 0 {
-		return fmt.Errorf("%w: %q", ErrAccountNotFound, oldAlias)
-	}
+		if targetIdx < 0 {
+			return fmt.Errorf("%w: %q", ErrAccountNotFound, oldAlias)
+		}
 
-	if err := os.Rename(s.accountPath(oldAlias), s.accountPath(newAlias)); err != nil {
-		return fmt.Errorf("renaming snapshot file: %w", err)
-	}
+		if err := os.Rename(s.accountPath(oldAlias), s.accountPath(newAlias)); err != nil {
+			return fmt.Errorf("renaming snapshot file: %w", err)
+		}
 
-	idx.Accounts[targetIdx].Alias = newAlias
-	idx.Accounts[targetIdx].UpdatedAt = time.Now().UTC()
-	if idx.ActiveAlias == oldAlias {
-		idx.ActiveAlias = newAlias
-	}
-	sortAccounts(idx.Accounts)
-	return s.saveIndex(idx)
+		idx.Accounts[targetIdx].Alias = newAlias
+		idx.Accounts[targetIdx].UpdatedAt = time.Now().UTC()
+		if idx.ActiveAlias == oldAlias {
+			idx.ActiveAlias = newAlias
+		}
+		sortAccounts(idx.Accounts)
+		return s.saveIndex(idx)
+	})
 }
 
 // FindByFingerprint returns the alias matching a credential fingerprint, or empty string if none.
@@ -841,16 +924,24 @@ func (s *Store) FindByFingerprint(fingerprint string) (string, error) {
 	if fingerprint == "" {
 		return "", nil
 	}
-	idx, err := s.loadIndex()
+	var match string
+	err := s.withLock(false, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
+		}
+		for _, acc := range idx.Accounts {
+			if acc.Fingerprint == fingerprint {
+				match = acc.Alias
+				return nil
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return "", err
 	}
-	for _, acc := range idx.Accounts {
-		if acc.Fingerprint == fingerprint {
-			return acc.Alias, nil
-		}
-	}
-	return "", nil
+	return match, nil
 }
 
 // FindByEmail returns all saved aliases matching email (case-insensitive).
@@ -859,17 +950,76 @@ func (s *Store) FindByEmail(email string) ([]string, error) {
 	if email == "" {
 		return nil, nil
 	}
-	idx, err := s.loadIndex()
+	var matches []string
+	err := s.withLock(false, func() error {
+		idx, err := s.loadIndex()
+		if err != nil {
+			return err
+		}
+		for _, acc := range idx.Accounts {
+			if strings.EqualFold(strings.TrimSpace(acc.Email), email) {
+				matches = append(matches, acc.Alias)
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	var matches []string
-	for _, acc := range idx.Accounts {
-		if strings.EqualFold(strings.TrimSpace(acc.Email), email) {
-			matches = append(matches, acc.Alias)
+	return matches, nil
+}
+
+// KeyStorageStatus inspects where the store's AES master key resides without creating or migrating anything.
+func (s *Store) KeyStorageStatus(ctx context.Context) (*KeyStorageStatus, error) {
+	var status *KeyStorageStatus
+	err := s.withLock(false, func() error {
+		if s.KeyProvider != nil {
+			var err error
+			status, err = s.KeyProvider.Status(ctx)
+			return err
+		}
+		keyPath := s.keyPath()
+		st := &KeyStorageStatus{
+			Mode:         "uninitialized",
+			KeyPath:      keyPath,
+			HasEncrypted: hasEncryptedData(s.BaseDir),
+		}
+		if info, statErr := os.Stat(keyPath); statErr == nil {
+			st.KeyFileExists = true
+			st.KeyFileMode = info.Mode().Perm()
+			st.Mode = "file"
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("cannot stat encryption key %s: %w", keyPath, statErr)
+		}
+		status = st
+		return nil
+	})
+	return status, err
+}
+
+func (s *Store) withLock(createDir bool, fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if createDir {
+		if err := os.MkdirAll(s.BaseDir, 0o700); err != nil {
+			return fmt.Errorf("creating store dir %q: %w", s.BaseDir, err)
+		}
+	} else {
+		if _, err := os.Stat(s.BaseDir); errors.Is(err, os.ErrNotExist) {
+			return fn()
 		}
 	}
-	return matches, nil
+	return lockFileAndRun(filepath.Join(s.BaseDir, lockFileName), fn)
+}
+
+func (s *Store) loadOrCreateKeyLocked() ([]byte, error) {
+	if s.KeyProvider != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), keyOpTimeout)
+		defer cancel()
+		return s.KeyProvider.LoadOrCreateKey(ctx)
+	}
+	return loadOrCreateFileKeySafe(s.BaseDir, s.keyPath())
 }
 
 func (s *Store) ensureDirs() error {

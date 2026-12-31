@@ -95,4 +95,18 @@ func TestMCPServeRoundTrip(t *testing.T) {
 	if !strings.Contains(lines[3], `work@corp.test`) {
 		t.Fatalf("expected account_list to include saved email, got: %s", lines[3])
 	}
+
+	optsDefault := buildMCPSwitchOptions(nil, false, false)
+	if !optsDefault.DeferRestart || optsDefault.ForceRestart {
+		t.Fatalf("expected nil restart_server to default to DeferRestart=true, got %+v", optsDefault)
+	}
+	f := false
+	optsOff := buildMCPSwitchOptions(&f, false, true)
+	if optsOff.DeferRestart || optsOff.RestartServer || !optsOff.Strict {
+		t.Fatalf("expected restart_server=false with strict=true, got %+v", optsOff)
+	}
+	optsForce := buildMCPSwitchOptions(&f, true, false)
+	if !optsForce.RestartServer || !optsForce.ForceRestart {
+		t.Fatalf("expected force_restart=true to enable synchronous force restart, got %+v", optsForce)
+	}
 }

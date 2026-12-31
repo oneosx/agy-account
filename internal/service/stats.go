@@ -30,6 +30,7 @@ type DailyLocalStats struct {
 // LocalStatsReport summarizes purely offline local agy CLI session usage from brain transcripts.
 type LocalStatsReport struct {
 	BrainDir            string            `json:"brain_dir"`
+	BrainDirs           []string          `json:"brain_dirs,omitempty"`
 	Days                int               `json:"days"`
 	TotalSessions       int               `json:"total_sessions"`
 	TotalUserTurns      int               `json:"total_user_turns"`
@@ -45,39 +46,80 @@ type statsTranscriptLine struct {
 	Content   string `json:"content"`
 }
 
-// LocalStats scans ~/.gemini/antigravity-cli/brain offline (zero network calls) to summarize
+// LocalStats scans Antigravity brain directories offline (zero network calls) to summarize
 // recent conversation sessions, turns, tool calls, and approximate token volume.
 func (s *Service) LocalStats(days int) (*LocalStatsReport, error) {
-	brainDir, err := handoff.DefaultBrainDir()
+	brainDirs, err := handoff.DefaultBrainDirs()
 	if err != nil {
 		return nil, err
 	}
-	return CollectLocalStats(brainDir, days, time.Now().UTC())
+	return CollectLocalStatsDirs(brainDirs, days, time.Now().UTC())
 }
 
 // CollectLocalStats performs offline transcript aggregation for brainDir over the past `days`
 // (days <= 0 includes all local sessions).
 func CollectLocalStats(brainDir string, days int, now time.Time) (*LocalStatsReport, error) {
+	return CollectLocalStatsDirs([]string{brainDir}, days, now)
+}
+
+// CollectLocalStatsDirs performs offline transcript aggregation across multiple brain directories,
+// deduplicating duplicate conversation IDs by keeping the most recently modified transcript.
+func CollectLocalStatsDirs(brainDirs []string, days int, now time.Time) (*LocalStatsReport, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	primaryDir := ""
+	if len(brainDirs) > 0 {
+		primaryDir = brainDirs[0]
+	}
 	report := &LocalStatsReport{
-		BrainDir: brainDir,
+		BrainDir: primaryDir,
 		Days:     days,
 		Daily:    []DailyLocalStats{},
 	}
-
-	entries, err := os.ReadDir(brainDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return report, nil
-		}
-		return nil, fmt.Errorf("reading brain dir %q: %w", brainDir, err)
+	if len(brainDirs) > 1 {
+		report.BrainDirs = append([]string(nil), brainDirs...)
 	}
 
 	var cutoff time.Time
 	if days > 0 {
 		cutoff = now.AddDate(0, 0, -days)
+	}
+
+	type transcriptTarget struct {
+		path    string
+		modTime time.Time
+	}
+	byConv := map[string]transcriptTarget{}
+	for _, brainDir := range brainDirs {
+		entries, err := os.ReadDir(brainDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("reading brain dir %q: %w", brainDir, err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			transcriptPath := filepath.Join(brainDir, entry.Name(), ".system_generated", "logs", "transcript.jsonl")
+			info, statErr := os.Stat(transcriptPath)
+			if statErr != nil || info.IsDir() {
+				continue
+			}
+			modTime := info.ModTime().UTC()
+			if !cutoff.IsZero() && modTime.Before(cutoff) {
+				continue
+			}
+			prev, exists := byConv[entry.Name()]
+			if !exists || modTime.After(prev.modTime) {
+				byConv[entry.Name()] = transcriptTarget{
+					path:    transcriptPath,
+					modTime: modTime,
+				}
+			}
+		}
 	}
 
 	byDay := map[string]*DailyLocalStats{}
@@ -90,21 +132,8 @@ func CollectLocalStats(brainDir string, days int, now time.Time) (*LocalStatsRep
 		return d
 	}
 
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		transcriptPath := filepath.Join(brainDir, entry.Name(), ".system_generated", "logs", "transcript.jsonl")
-		info, err := os.Stat(transcriptPath)
-		if err != nil || info.IsDir() {
-			continue
-		}
-		modTime := info.ModTime().UTC()
-		if !cutoff.IsZero() && modTime.Before(cutoff) {
-			continue
-		}
-
-		userTurns, assistantTurns, toolCalls, approxTokens, sessionDate, err := scanTranscriptStats(transcriptPath, modTime)
+	for _, target := range byConv {
+		userTurns, assistantTurns, toolCalls, approxTokens, sessionDate, err := scanTranscriptStats(target.path, target.modTime)
 		if err != nil {
 			continue
 		}

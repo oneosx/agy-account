@@ -16,5 +16,5 @@ Reply in Simplified Chinese when the user writes in Chinese or system locale is 
    - `min_quota`: integer `0-100` if the user mentions a threshold.
    - `only_if_low`: `true` if the user asks to switch only when current quota is low.
    - `apply`: `true` only if the user explicitly asks to switch now; otherwise default to `false` (preview first).
-2. Call MCP tool `account_next` with those parameters (keep `restart_server: false` inside an active turn unless explicitly requested).
-3. Show the recommended account, selection reason, and cached quota summary. If applied, remind the user to exit and reopen `agy` (or run `agy-account continue --next` in a terminal).
+2. Call MCP tool `account_next` with those parameters (when `apply: true`, it automatically schedules a safe background `agy server restart --wait` if the shared server is running).
+3. Show the recommended account, selection reason, and cached quota summary. If applied, report whether server restart was scheduled and remind the user to exit and reopen standalone `agy` sessions (or run `agy-account continue --next` in a terminal).

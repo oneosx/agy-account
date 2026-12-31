@@ -72,3 +72,16 @@ func TestGeneratePicksLatestTranscriptAndCleansTags(t *testing.T) {
 		t.Fatalf("expected assistant reply in handoff:\n%s", content)
 	}
 }
+
+func TestDefaultBrainDirsRespectsOverride(t *testing.T) {
+	custom := filepath.Join(t.TempDir(), "custom-brain")
+	t.Setenv("AGY_BRAIN_DIR", custom)
+
+	dirs, err := DefaultBrainDirs()
+	if err != nil {
+		t.Fatalf("DefaultBrainDirs: %v", err)
+	}
+	if len(dirs) != 1 || dirs[0] != custom {
+		t.Fatalf("DefaultBrainDirs = %v, want [%s]", dirs, custom)
+	}
+}
