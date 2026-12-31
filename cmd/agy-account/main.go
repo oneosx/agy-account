@@ -25,7 +25,7 @@ import (
 	"agy-account/internal/store"
 )
 
-const version = "0.7.0"
+const version = "0.7.1"
 
 func main() {
 	args := os.Args[1:]
@@ -39,12 +39,16 @@ func main() {
 			defer stopInput()
 		}
 	}
-	if err := run(ctx, args, os.Stdout, os.Stderr); err != nil {
+	stdout, stderr := io.Writer(terminalOutput{os.Stdout}), terminalOutput{os.Stderr}
+	if len(args) > 0 && (args[0] == "mcp" || args[0] == "hook") {
+		stdout = os.Stdout
+	}
+	if err := run(ctx, args, stdout, stderr); err != nil {
 		if errors.Is(err, errSelectionCanceled) {
-			fmt.Fprintln(os.Stderr, i18n.T("Canceled.", "已取消。"))
+			fmt.Fprintln(stderr, i18n.T("Canceled.", "已取消。"))
 			return
 		}
-		fmt.Fprintf(os.Stderr, "%s: %v\n", i18n.T("Error", "错误"), err)
+		fmt.Fprintf(stderr, "%s: %v\n", i18n.T("Error", "错误"), err)
 		os.Exit(1)
 	}
 }
@@ -502,6 +506,9 @@ func printSwitchResult(res *service.SwitchResult, stdout, stderr io.Writer) {
 			res.Sync.KeyringUpdated || res.Sync.UnifiedKeyringUpdated,
 			res.Sync.FileUpdated,
 		))
+		if res.Sync.FileFallback {
+			fmt.Fprintln(stdout, i18n.T("No system keyring provider; using local credential files.", "系统钥匙串不可用，已使用本地凭据文件。"))
+		}
 	}
 	if res.BackupPath != "" {
 		fmt.Fprintln(stdout, i18n.Tf("Backup: %s", "切换前备份: %s", res.BackupPath))
@@ -517,8 +524,8 @@ func printSwitchResult(res *service.SwitchResult, stdout, stderr io.Writer) {
 		))
 	case switchStateUnconfirmed:
 		fmt.Fprintln(stdout, i18n.T(
-			"Server: restart outcome could not be confirmed.",
-			"后台服务: 无法确认重启结果。",
+			"Account activation could not be confirmed; see the warnings below.",
+			"账号生效状态尚未确认，请查看下方警告。",
 		))
 	}
 	if res.Sync != nil {

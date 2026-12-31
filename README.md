@@ -7,7 +7,7 @@
 - **自动中英文切换**：根据系统语言自动选择中文或英文输出（按 `AGY_ACCOUNT_LANG` → `LC_ALL` → `LC_MESSAGES` → `LANG` → `LANGUAGE` → macOS `AppleLanguages` 顺序检测），覆盖 CLI、Hook、MCP 工具描述与交接摘要；可通过 `AGY_ACCOUNT_LANG=zh|en` 手动覆盖。
 - **Linux & macOS 跨平台**：
   - macOS：原生 `/usr/bin/security`（Keychain，`service=gemini`, `account=antigravity`）+ 文件镜像同步；统一通过 `security -i` stdin 写入（含 `-X` 十六进制编码兜底），避免明文暴露在进程参数中。
-  - Linux：原生 `secret-tool`（GNOME Keyring / KWallet Secret Service）+ 文件镜像同步；无桌面/无 D-Bus 环境下自动降级到 `0600` 文件镜像。
+  - Linux：原生 `secret-tool`（GNOME Keyring / KWallet Secret Service）+ 文件镜像同步；没有可用的 Secret Service 提供程序时，自动降级到 `0600` 文件镜像。即使 D-Bus 已运行、没有可启动的提供程序，仍可使用经读回校验的凭据文件；钥匙串锁定或其他访问错误会单独提示。
 - **本地加密快照与安全保护**：
   - 账号快照使用 **AES-256-GCM** 加密存储于 `~/.config/agy-account/accounts/<alias>.enc`，跨进程通过 `flock` 文件锁保护 `index.json` 与快照读写安全。
   - 主加密密钥优先托管于系统钥匙串（macOS Keychain / Linux Secret Service），并自动迁移清理旧版明文 `encryption.key`；无桌面环境自动降级为 `0600` 文件（可通过 `AGY_ACCOUNT_KEY_BACKEND=file` 强制指定）。

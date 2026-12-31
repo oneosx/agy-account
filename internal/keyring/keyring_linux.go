@@ -139,6 +139,11 @@ func wrapLinuxSecretError(op string, ctx context.Context, err error, detail stri
 		return fmt.Errorf("%s: %w (%v)", op, ErrKeyringLocked, ctx.Err())
 	}
 	lower := strings.ToLower(detail)
+	if strings.Contains(lower, "the name is not activatable") ||
+		strings.Contains(lower, "org.freedesktop.dbus.error.serviceunknown") ||
+		(strings.Contains(lower, "org.freedesktop.secrets") && strings.Contains(lower, "not provided by any .service")) {
+		return fmt.Errorf("%s: %w (%s)", op, ErrKeyringUnavailable, detail)
+	}
 	for _, needle := range []string{
 		"locked",
 		"cannot autolaunch d-bus",

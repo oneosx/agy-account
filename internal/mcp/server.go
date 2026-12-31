@@ -977,7 +977,11 @@ func summarizeSwitchResult(res *service.SwitchResult) string {
 		case "reopen_required":
 			b.WriteString(i18n.T("Server restart: not pending; reopen active agy sessions to use the new credentials", "后台服务重启：未排期；请重新打开活跃 agy 会话以使用新凭据") + "\n")
 		case "unconfirmed":
-			b.WriteString(i18n.T("Server restart: unconfirmed; verify with `agy server status` or retry the switch", "后台服务重启：未确认；请用 `agy server status` 验证或重试切换") + "\n")
+			if res.ServerRestarted {
+				b.WriteString(i18n.T("Server restarted, but account activation is unconfirmed.", "后台服务已重启，但账号生效状态尚未确认。") + "\n")
+			} else {
+				b.WriteString(i18n.T("Account activation is unconfirmed; review the warnings.", "账号生效状态尚未确认，请查看警告。") + "\n")
+			}
 		case "credentials_written":
 			b.WriteString(i18n.T("Server restart: not scheduled (no shared server restart pending)", "后台服务重启：未排期（无共享服务重启待执行）") + "\n")
 		default:
@@ -996,6 +1000,9 @@ func summarizeSwitchResult(res *service.SwitchResult) string {
 				b.WriteString(i18n.T("Server restart: not pending; reopen active agy sessions to use the new credentials", "后台服务重启：未排期；请重新打开活跃 agy 会话以使用新凭据") + "\n")
 			}
 		}
+	}
+	if res.Sync != nil && res.Sync.FileFallback {
+		b.WriteString(i18n.T("No system keyring provider; using local credential files.", "系统钥匙串不可用，已使用本地凭据文件。") + "\n")
 	}
 	if res.Sync != nil && len(res.Sync.Warnings) > 0 {
 		fmt.Fprintf(&b, "%s: %s\n", i18n.T("Warnings", "警告"), strings.Join(res.Sync.Warnings, "; "))

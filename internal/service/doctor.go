@@ -155,6 +155,12 @@ func (s *Service) Doctor(ctx context.Context) (*DoctorReport, error) {
 					Status:  "ok",
 					Message: i18n.Tf("%s is available and unlocked", "%s 可用且已解锁", s.Keyring.Backend.Name()),
 				})
+			case errors.Is(probeErr, keyring.ErrKeyringUnavailable):
+				add(DoctorCheck{
+					Name: "keyring_backend", Status: "warn",
+					Message: i18n.T("No Secret Service provider is running or activatable.", "没有运行中或可启动的 Secret Service 提供程序。"),
+					Hint:    i18n.T("Verified credential files can be used without a Secret Service provider.", "无需启动 Secret Service，即可使用已校验的本地凭据文件。"),
+				})
 			case keyring.IsKeyringLocked(probeErr):
 				hint := i18n.T(
 					"Unlock gnome-keyring/KWallet or start the Secret Service daemon; in headless/SSH sessions agy-account safely falls back to 0600 credential files.",

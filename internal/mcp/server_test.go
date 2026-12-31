@@ -323,7 +323,7 @@ func TestSummarizeSwitchResultStates(t *testing.T) {
 		{"pending", "restart_scheduled", false, 43210, "Server restart: pending", "后台服务重启：等待中", false},
 		{"verified", "restarted", false, 0, "Server restart: verified", "后台服务重启：已确认", false},
 		{"reopen", "reopen_required", false, 0, "Server restart: not pending", "后台服务重启：未排期", false},
-		{"unconfirmed", "unconfirmed", false, 0, "Server restart: unconfirmed", "后台服务重启：未确认", true},
+		{"unconfirmed", "unconfirmed", false, 0, "Account activation is unconfirmed", "账号生效状态尚未确认", false},
 	}
 	for _, tc := range cases {
 		tc := tc

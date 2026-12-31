@@ -1,6 +1,6 @@
 {
   "name": "agy-account",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Zero-dependency Go multi-account switcher for Google Antigravity CLI (Linux & macOS)",
   "logo": "assets/logo.svg",
   "homepage": "https://github.com/oneosx/agy-account",

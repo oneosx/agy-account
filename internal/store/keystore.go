@@ -95,6 +95,8 @@ func (k *KeyringKeyProvider) LoadOrCreateKey(ctx context.Context) ([]byte, error
 		}
 		return key, nil
 
+	case errors.Is(krErr, keyring.ErrKeyringUnavailable):
+		return loadOrCreateFileKeySafe(k.BaseDir, keyPath)
 	case !errors.Is(krErr, keyring.ErrNotFound):
 		// Keyring may be locked (e.g. headless SSH): allow legacy file key if present,
 		// otherwise fail closed rather than generating a conflicting key.
@@ -177,7 +179,7 @@ func (k *KeyringKeyProvider) Status(ctx context.Context) (*KeyStorageStatus, err
 			st.Mode = "os-keyring"
 		}
 		return st, nil
-	case errors.Is(krErr, keyring.ErrNotFound):
+	case errors.Is(krErr, keyring.ErrNotFound), errors.Is(krErr, keyring.ErrKeyringUnavailable):
 		return st, nil
 	default:
 		return st, krErr

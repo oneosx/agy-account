@@ -26,6 +26,9 @@ const (
 // ErrNotFound is returned when no credential exists in the backend or file mirror.
 var ErrNotFound = errors.New("credential not found")
 
+// ErrKeyringUnavailable means no Secret Service provider is present, unlike a locked keyring.
+var ErrKeyringUnavailable = errors.New("keyring provider unavailable")
+
 // ErrKeyringLocked is returned when the OS keyring exists but is locked, unreachable,
 // or refuses non-interactive access (e.g. headless Linux SSH or locked macOS Keychain).
 var ErrKeyringLocked = errors.New("keyring is locked or unreachable")
@@ -95,6 +98,7 @@ type SyncReport struct {
 	UnifiedTokenUpdated   bool     `json:"unified_token_updated,omitempty"`
 	KeyringUpdated        bool     `json:"keyring_updated"`
 	FileUpdated           bool     `json:"file_updated"`
+	FileFallback          bool     `json:"file_fallback,omitempty"`
 	Warnings              []string `json:"warnings"`
 }
 
@@ -234,7 +238,7 @@ func (m *Manager) ReadLive(ctx context.Context) (*LiveCredential, []string, erro
 			case err == nil && len(secret) > 0:
 				cred.UnifiedKeyring = secret
 				cred.UnifiedKeyringFound = true
-			case err != nil && !errors.Is(err, ErrNotFound):
+			case err != nil && !noKeyringEntry(err):
 				warnings = append(warnings, fmt.Sprintf("unified keyring read (%s): %v", m.Backend.Name(), err))
 			}
 		}
@@ -244,7 +248,7 @@ func (m *Manager) ReadLive(ctx context.Context) (*LiveCredential, []string, erro
 			case err == nil && len(secret) > 0:
 				cred.KeyringSecret = secret
 				cred.KeyringFound = true
-			case err != nil && !errors.Is(err, ErrNotFound):
+			case err != nil && !noKeyringEntry(err):
 				warnings = append(warnings, fmt.Sprintf("keyring read (%s): %v", m.Backend.Name(), err))
 			}
 		}
@@ -326,20 +330,8 @@ func (m *Manager) WriteLive(ctx context.Context, cred *LiveCredential) (*SyncRep
 		}
 	}
 
-	if m.UnifiedAccount != "" && m.UnifiedAccount != m.Account {
-		if len(unifiedKeyringPayload) > 0 {
-			if m.Backend != nil && m.Backend.Available() {
-				if err := m.Backend.Set(ctx, m.Service, m.UnifiedAccount, unifiedKeyringPayload); err != nil {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("unified keyring write (%s) failed: %v", m.Backend.Name(), err))
-				} else {
-					report.UnifiedKeyringUpdated = true
-				}
-			}
-		} else if m.Backend != nil && m.Backend.Available() {
-			if err := m.Backend.Delete(ctx, m.Service, m.UnifiedAccount); err != nil && !errors.Is(err, ErrNotFound) {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("removing stale unified keyring item failed: %v", err))
-			}
-		}
+	if m.UnifiedAccount != m.Account {
+		m.syncKeyring(ctx, report, m.UnifiedAccount, "unified keyring", unifiedKeyringPayload, &report.UnifiedKeyringUpdated)
 	}
 
 	if m.UnifiedTokenFile != "" {
@@ -365,25 +357,7 @@ func (m *Manager) WriteLive(ctx context.Context, cred *LiveCredential) (*SyncRep
 		filePayload = cred.KeyringSecret
 	}
 
-	if len(keyringPayload) > 0 {
-		if m.Backend != nil && m.Backend.Available() && m.Account != "" {
-			if err := m.Backend.Set(ctx, m.Service, m.Account, keyringPayload); err != nil {
-				report.Warnings = append(report.Warnings, fmt.Sprintf("keyring write (%s) failed: %v", m.Backend.Name(), err))
-			} else {
-				report.KeyringUpdated = true
-			}
-		} else if m.Backend != nil && !report.UnifiedUpdated && !report.UnifiedTokenUpdated {
-			report.Warnings = append(
-				report.Warnings,
-				fmt.Sprintf("keyring backend %q unavailable; wrote file storage only", m.Backend.Name()),
-			)
-		}
-	} else if m.Backend != nil && m.Backend.Available() && m.Account != "" {
-		// Clear stale legacy keyring item when restoring a unified-only snapshot.
-		if err := m.Backend.Delete(ctx, m.Service, m.Account); err != nil && !errors.Is(err, ErrNotFound) {
-			report.Warnings = append(report.Warnings, fmt.Sprintf("removing stale legacy keyring item failed: %v", err))
-		}
-	}
+	m.syncKeyring(ctx, report, m.Account, "legacy keyring", keyringPayload, &report.KeyringUpdated)
 
 	if m.TokenFile != "" {
 		if len(filePayload) > 0 {
@@ -399,11 +373,46 @@ func (m *Manager) WriteLive(ctx context.Context, cred *LiveCredential) (*SyncRep
 		}
 	}
 
+	report.FileFallback = report.FileFallback && (report.UnifiedUpdated || report.UnifiedTokenUpdated || report.FileUpdated)
 	if !report.UnifiedUpdated && !report.UnifiedKeyringUpdated && !report.UnifiedTokenUpdated && !report.KeyringUpdated && !report.FileUpdated {
 		return report, fmt.Errorf("failed to update unified session, unified token, keyring, and token file: %s", strings.Join(report.Warnings, "; "))
 	}
 
 	return report, nil
+}
+
+func noKeyringEntry(err error) bool {
+	return errors.Is(err, ErrNotFound) || errors.Is(err, ErrKeyringUnavailable)
+}
+
+func (m *Manager) syncKeyring(ctx context.Context, report *SyncReport, account, label string, payload []byte, updated *bool) {
+	if m.Backend == nil || account == "" {
+		return
+	}
+	if report.FileFallback || !m.Backend.Available() {
+		report.FileFallback = true
+		return
+	}
+	var err error
+	operation := "write"
+	if len(payload) == 0 {
+		operation = "clear"
+		err = m.Backend.Delete(ctx, m.Service, account)
+		if errors.Is(err, ErrNotFound) {
+			return
+		}
+	} else {
+		err = m.Backend.Set(ctx, m.Service, account, payload)
+	}
+	if errors.Is(err, ErrKeyringUnavailable) {
+		report.FileFallback = true
+		return
+	}
+	if err != nil {
+		report.Warnings = append(report.Warnings, fmt.Sprintf("%s %s failed: %v", label, operation, err))
+		return
+	}
+	*updated = len(payload) > 0
 }
 
 // ClearLive deletes active credentials from unified session file, unified token/keyring,
@@ -426,18 +435,18 @@ func (m *Manager) ClearLive(ctx context.Context) (*SyncReport, error) {
 		if m.Backend.Available() {
 			if m.UnifiedAccount != "" && m.UnifiedAccount != m.Account {
 				err := m.Backend.Delete(ctx, m.Service, m.UnifiedAccount)
-				if err != nil && !errors.Is(err, ErrNotFound) {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("unified keyring delete failed: %v", err))
-				} else {
+				if err == nil || errors.Is(err, ErrNotFound) {
 					report.UnifiedKeyringUpdated = true
+				} else if !errors.Is(err, ErrKeyringUnavailable) {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("unified keyring delete failed: %v", err))
 				}
 			}
 			if m.Account != "" {
 				err := m.Backend.Delete(ctx, m.Service, m.Account)
-				if err != nil && !errors.Is(err, ErrNotFound) {
-					report.Warnings = append(report.Warnings, fmt.Sprintf("keyring delete failed: %v", err))
-				} else {
+				if err == nil || errors.Is(err, ErrNotFound) {
 					report.KeyringUpdated = true
+				} else if !errors.Is(err, ErrKeyringUnavailable) {
+					report.Warnings = append(report.Warnings, fmt.Sprintf("keyring delete failed: %v", err))
 				}
 			}
 		}
