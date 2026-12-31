@@ -336,7 +336,9 @@ func (m *Manager) WriteLive(ctx context.Context, cred *LiveCredential) (*SyncRep
 				}
 			}
 		} else if m.Backend != nil && m.Backend.Available() {
-			_ = m.Backend.Delete(ctx, m.Service, m.UnifiedAccount)
+			if err := m.Backend.Delete(ctx, m.Service, m.UnifiedAccount); err != nil && !errors.Is(err, ErrNotFound) {
+				report.Warnings = append(report.Warnings, fmt.Sprintf("removing stale unified keyring item failed: %v", err))
+			}
 		}
 	}
 
@@ -378,7 +380,9 @@ func (m *Manager) WriteLive(ctx context.Context, cred *LiveCredential) (*SyncRep
 		}
 	} else if m.Backend != nil && m.Backend.Available() && m.Account != "" {
 		// Clear stale legacy keyring item when restoring a unified-only snapshot.
-		_ = m.Backend.Delete(ctx, m.Service, m.Account)
+		if err := m.Backend.Delete(ctx, m.Service, m.Account); err != nil && !errors.Is(err, ErrNotFound) {
+			report.Warnings = append(report.Warnings, fmt.Sprintf("removing stale legacy keyring item failed: %v", err))
+		}
 	}
 
 	if m.TokenFile != "" {

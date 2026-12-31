@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -16,18 +17,49 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"agy-account/internal/agy"
 	"agy-account/internal/i18n"
 	"agy-account/internal/mcp"
+	"agy-account/internal/preferences"
 	"agy-account/internal/service"
 	"agy-account/internal/store"
 )
 
-const version = "0.6.0"
+const version = "0.7.0"
 
 func main() {
-	if err := run(context.Background(), os.Args[1:], os.Stdout, os.Stderr); err != nil {
+	args := os.Args[1:]
+	ctx := context.Background()
+	if shouldInstallSignalContext(args) {
+		var stop context.CancelFunc
+		ctx, stop = signal.NotifyContext(context.Background(), notifySignals()...)
+		defer stop()
+		if len(args) > 0 && (args[0] == "mcp" || args[0] == "hook") {
+			stopInput := context.AfterFunc(ctx, func() { _ = os.Stdin.Close() })
+			defer stopInput()
+		}
+	}
+	if err := run(ctx, args, os.Stdout, os.Stderr); err != nil {
+		if errors.Is(err, errSelectionCanceled) {
+			fmt.Fprintln(os.Stderr, i18n.T("Canceled.", "已取消。"))
+			return
+		}
 		fmt.Fprintf(os.Stderr, "%s: %v\n", i18n.T("Error", "错误"), err)
 		os.Exit(1)
+	}
+}
+
+// Passphrase commands manage terminal input themselves. Credential-changing
+// commands must receive cancellation so they can restore the previous login.
+func shouldInstallSignalContext(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	switch args[0] {
+	case "export", "import":
+		return false
+	default:
+		return true
 	}
 }
 
@@ -44,6 +76,12 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	case "-h", "--help", "help":
 		printUsage(stdout)
 		return nil
+	case "completion":
+		return runCompletion(rest, stdout)
+	case "__complete":
+		return runComplete(rest, stdout)
+	case "config":
+		return runConfig(nil, rest, stdout, stderr)
 	case "version", "--version", "-v":
 		svc, err := service.New()
 		backend := "unknown"
@@ -185,39 +223,15 @@ func runLogin(ctx context.Context, svc *service.Service, args []string, stdout, 
 			noBrowserSet = true
 		}
 	})
-	if !noBrowserSet && service.IsHeadlessSession() {
-		noBrowser = true
-		fmt.Fprintln(stderr, i18n.T(
-			"Headless/SSH session detected; automatically passing --no-browser to `agy login`.",
-			"检测到无桌面/SSH 会话，已自动向 `agy login` 传递 --no-browser。",
-		))
-	}
-
-	meta, backupPath, err := svc.LoginAndSave(ctx, alias, email, note, noBrowser)
-	if err != nil {
-		return err
-	}
-
-	if backupPath != "" {
-		fmt.Fprintln(stdout, i18n.Tf(
-			"Backed up previous credentials to %s",
-			"已备份原凭据到 %s",
-			backupPath,
-		))
-	}
-	fmt.Fprintln(stdout, i18n.Tf(
-		"Logged in and saved account %q (fingerprint: %s)",
-		"已登录并保存账号 %q（指纹: %s）",
-		meta.Alias,
-		meta.Fingerprint,
-	))
-	return nil
+	_, _, err = loginAndSave(ctx, svc, alias, email, note, noBrowser, noBrowserSet, stdout, stderr)
+	return err
 }
 
 func runList(ctx context.Context, svc *service.Service, args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("list", flag.ContinueOnError)
-	var asJSON bool
+	var asJSON, verbose bool
 	fs.BoolVar(&asJSON, "json", false, i18n.T("Output JSON", "以 JSON 格式输出"))
+	fs.BoolVar(&verbose, "verbose", false, i18n.T("Show fingerprint column in human-readable output", "在人类可读输出中显示指纹列"))
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -237,13 +251,22 @@ func runList(ctx context.Context, svc *service.Service, args []string, stdout io
 		))
 		return nil
 	}
+	return writeAccountList(stdout, res, time.Now().UTC(), verbose)
+}
 
-	now := time.Now().UTC()
+func writeAccountList(stdout io.Writer, res *service.ListResult, now time.Time, verbose bool) error {
 	tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, i18n.T(
-		"STATE\tALIAS\tPRI\tEMAIL\tQUOTA\tFINGERPRINT\tNOTE\tLAST USED",
-		"状态\t别名\t优先级\t邮箱\t缓存额度\t指纹\t备注\t最近使用",
-	))
+	if verbose {
+		fmt.Fprintln(tw, i18n.T(
+			"STATE\tALIAS\tPRI\tEMAIL\tQUOTA\tFINGERPRINT\tNOTE\tLAST USED",
+			"状态\t别名\t优先级\t邮箱\t缓存额度\t指纹\t备注\t最近使用",
+		))
+	} else {
+		fmt.Fprintln(tw, i18n.T(
+			"STATE\tALIAS\tPRI\tEMAIL\tQUOTA\tNOTE\tLAST USED",
+			"状态\t别名\t优先级\t邮箱\t缓存额度\t备注\t最近使用",
+		))
+	}
 	for _, acc := range res.Accounts {
 		state := ""
 		switch {
@@ -270,7 +293,7 @@ func runList(ctx context.Context, svc *service.Service, args []string, stdout io
 		if email == "" {
 			email = "-"
 		}
-		quota := service.FormatQuotaSummary(acc.Quota, now)
+		quota := service.QuotaDisplay(acc.Quota, now)
 		if quota == "" {
 			quota = "-"
 		}
@@ -278,7 +301,11 @@ func runList(ctx context.Context, svc *service.Service, args []string, stdout io
 		if note == "" {
 			note = "-"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", state, acc.Alias, pri, email, quota, acc.Fingerprint, note, lastUsed)
+		if verbose {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", state, acc.Alias, pri, email, quota, acc.Fingerprint, note, lastUsed)
+		} else {
+			fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", state, acc.Alias, pri, email, quota, note, lastUsed)
+		}
 	}
 	return tw.Flush()
 }
@@ -328,10 +355,31 @@ func runStatus(ctx context.Context, svc *service.Service, args []string, stdout 
 	return nil
 }
 
+const (
+	switchStateUnchanged          = "unchanged"
+	switchStateCredentialsWritten = "credentials_written"
+	switchStateRestartScheduled   = "restart_scheduled"
+	switchStateRestarted          = "restarted"
+	switchStateReopenRequired     = "reopen_required"
+	switchStateUnconfirmed        = "unconfirmed"
+)
+
+func validateSwitchTarget(alias string, back bool) error {
+	if back && strings.TrimSpace(alias) != "" {
+		return errors.New(i18n.T(
+			"cannot combine --back with an explicit alias",
+			"不能同时传入 --back 与具体账号别名",
+		))
+	}
+	return nil
+}
+
 func runSwitch(ctx context.Context, svc *service.Service, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("switch", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	var restart, noRestart, forceRestart, waitRestart, strict, asJSON bool
+	var restart, noRestart, forceRestart, waitRestart, strict, back, dryRun, asJSON bool
+	fs.BoolVar(&back, "back", false, i18n.T("Switch back to the previously active account", "切回上一个账号"))
+	fs.BoolVar(&dryRun, "dry-run", false, i18n.T("Show the target without changing credentials", "显示目标账号，不修改凭据"))
 	fs.BoolVar(&restart, "restart", false, i18n.T("Restart running agy server after switching (default: auto)", "切换后重启运行中的 agy server（默认自动执行）"))
 	fs.BoolVar(&noRestart, "no-restart", false, i18n.T("Skip automatic `agy server restart` after switching", "切换后跳过自动重启 agy server"))
 	fs.BoolVar(&forceRestart, "force-restart", false, i18n.T("Pass --force when restarting agy server", "重启 agy server 时传递 --force"))
@@ -343,13 +391,35 @@ func runSwitch(ctx context.Context, svc *service.Service, args []string, stdin i
 	if err != nil {
 		return err
 	}
-	swOpts, err := resolveSwitchServerOpts(restart, noRestart, forceRestart, waitRestart, strict)
+	if err := validateSwitchTarget(alias, back); err != nil {
+		return err
+	}
+	if dryRun {
+		return previewSwitch(svc, alias, back, asJSON, stdout)
+	}
+	settings, err := loadSettings(svc)
 	if err != nil {
 		return err
 	}
-	if alias == "" {
-		alias, err = selectAccountInteractive(ctx, svc, stdin, stderr)
+	swOpts, err := buildSwitchOptions(restartFlagValues{
+		restart:      restart,
+		noRestart:    noRestart,
+		forceRestart: forceRestart,
+		waitRestart:  waitRestart,
+	}, strict, settings.RestartMode())
+	if err != nil {
+		return err
+	}
+	if back {
+		swOpts.Back = true
+		alias = ""
+	} else if alias == "" {
+		alias, err = selectAccountInteractiveWithSettings(ctx, svc, settings, stdin, stderr)
 		if err != nil {
+			if errors.Is(err, errSelectionCanceled) {
+				fmt.Fprintln(stderr, i18n.T("Selection canceled.", "已取消选择。"))
+				return nil
+			}
 			return err
 		}
 	}
@@ -368,6 +438,36 @@ func runSwitch(ctx context.Context, svc *service.Service, args []string, stdin i
 }
 
 func printSwitchResult(res *service.SwitchResult, stdout, stderr io.Writer) {
+	noop := res.Noop || res.State == switchStateUnchanged
+	if noop {
+		if res.Email != "" {
+			fmt.Fprintln(stdout, i18n.Tf(
+				"No change: already using %q (%s)",
+				"无变更：当前已在使用 %q（%s）",
+				res.Alias,
+				res.Email,
+			))
+		} else {
+			fmt.Fprintln(stdout, i18n.Tf(
+				"No change: already using %q",
+				"无变更：当前已在使用 %q",
+				res.Alias,
+			))
+		}
+		state := res.State
+		if state == "" {
+			state = switchStateUnchanged
+		}
+		fmt.Fprintln(stdout, i18n.Tf("State: %s", "结果状态: %s", state))
+		if res.Sync != nil {
+			printWarnings(stderr, res.Sync.Warnings)
+		}
+		if res.NextAction != "" {
+			fmt.Fprintln(stdout, i18n.Tf("Next: %s", "下一步: %s", res.NextAction))
+		}
+		return
+	}
+
 	if res.Email != "" {
 		fmt.Fprintln(stdout, i18n.Tf(
 			"Switched active credentials to %q (%s)",
@@ -382,6 +482,9 @@ func printSwitchResult(res *service.SwitchResult, stdout, stderr io.Writer) {
 			res.Alias,
 		))
 	}
+	if res.State != "" {
+		fmt.Fprintln(stdout, i18n.Tf("State: %s", "结果状态: %s", res.State))
+	}
 	if res.BackfilledAlias != "" {
 		fmt.Fprintln(stdout, i18n.Tf(
 			"Backfilled refreshed tokens into %q before switching",
@@ -389,21 +492,41 @@ func printSwitchResult(res *service.SwitchResult, stdout, stderr io.Writer) {
 			res.BackfilledAlias,
 		))
 	}
-	fmt.Fprintln(stdout, i18n.Tf(
-		"Sync: unified_session=%t, unified_token=%t, keyring(%s)=%t, file_mirror=%t",
-		"同步结果: 统一会话=%t, 统一令牌=%t, 钥匙串(%s)=%t, 旧版镜像=%t",
-		res.Sync.UnifiedUpdated,
-		res.Sync.UnifiedTokenUpdated,
-		res.Sync.BackendName,
-		res.Sync.KeyringUpdated || res.Sync.UnifiedKeyringUpdated,
-		res.Sync.FileUpdated,
-	))
+	if res.Sync != nil {
+		fmt.Fprintln(stdout, i18n.Tf(
+			"Sync: unified_session=%t, unified_token=%t, keyring(%s)=%t, file_mirror=%t",
+			"同步结果: 统一会话=%t, 统一令牌=%t, 钥匙串(%s)=%t, 旧版镜像=%t",
+			res.Sync.UnifiedUpdated,
+			res.Sync.UnifiedTokenUpdated,
+			res.Sync.BackendName,
+			res.Sync.KeyringUpdated || res.Sync.UnifiedKeyringUpdated,
+			res.Sync.FileUpdated,
+		))
+	}
 	if res.BackupPath != "" {
 		fmt.Fprintln(stdout, i18n.Tf("Backup: %s", "切换前备份: %s", res.BackupPath))
 	}
-	printServerRestartOutcome(stdout, res.ServerRestarted, res.ServerRestartScheduled, res.ServerRestartPID)
-	printWarnings(stderr, res.Sync.Warnings)
-	fmt.Fprintln(stdout, i18n.Tf("Next: %s", "下一步: %s", res.NextAction))
+	restarted := res.ServerRestarted || res.State == switchStateRestarted
+	scheduled := res.ServerRestartScheduled || res.State == switchStateRestartScheduled
+	printServerRestartOutcome(stdout, restarted, scheduled, res.ServerRestartPID)
+	switch res.State {
+	case switchStateReopenRequired:
+		fmt.Fprintln(stdout, i18n.T(
+			"Server: not restarted; reopen active agy sessions to apply the switched credentials.",
+			"后台服务: 未重启；请重新打开活跃 agy 会话以应用切换后的凭据。",
+		))
+	case switchStateUnconfirmed:
+		fmt.Fprintln(stdout, i18n.T(
+			"Server: restart outcome could not be confirmed.",
+			"后台服务: 无法确认重启结果。",
+		))
+	}
+	if res.Sync != nil {
+		printWarnings(stderr, res.Sync.Warnings)
+	}
+	if res.NextAction != "" {
+		fmt.Fprintln(stdout, i18n.Tf("Next: %s", "下一步: %s", res.NextAction))
+	}
 }
 
 func printServerRestartOutcome(stdout io.Writer, restarted, scheduled bool, pid int) {
@@ -421,10 +544,10 @@ func runNext(ctx context.Context, svc *service.Service, args []string, stdout, s
 	var group string
 	var minQuota int
 	var onlyIfLow, restart, noRestart, forceRestart, waitRestart, strict, dryRun, asJSON bool
-	fs.StringVar(&group, "group", "", i18n.T("Optional quota group filter: gemini or 3p/claude", "可选配额分组过滤: gemini 或 3p/claude"))
-	fs.IntVar(&minQuota, "min-quota", 0, i18n.T("Minimum remaining quota percent threshold (0-100)", "最低剩余额度百分比阈值（0-100）"))
+	fs.StringVar(&group, "group", "", i18n.T("Optional quota group filter: gemini or 3p/claude (default: saved config or all)", "可选配额分组过滤: gemini 或 3p/claude（默认读取配置或 all）"))
+	fs.IntVar(&minQuota, "min-quota", 0, i18n.T("Minimum remaining quota percent threshold (0-100; default: saved config)", "最低剩余额度百分比阈值（0-100；默认读取配置）"))
 	fs.BoolVar(&onlyIfLow, "if-low", false, i18n.T("Only switch if current account's cached quota is below --min-quota", "仅在当前账号缓存额度低于 --min-quota 阈值时才切换"))
-	fs.BoolVar(&restart, "restart", false, i18n.T("Restart running agy server after switching (default: auto)", "切换后重启运行中的 agy server（默认自动执行）"))
+	fs.BoolVar(&restart, "restart", false, i18n.T("Restart running agy server after switching (default: saved config or auto)", "切换后重启运行中的 agy server（默认读取配置或自动执行）"))
 	fs.BoolVar(&noRestart, "no-restart", false, i18n.T("Skip automatic `agy server restart` after switching", "切换后跳过自动重启 agy server"))
 	fs.BoolVar(&forceRestart, "force-restart", false, i18n.T("Pass --force when restarting agy server", "重启 agy server 时传递 --force"))
 	fs.BoolVar(&waitRestart, "wait-restart", false, i18n.T("Wait for active turns before restarting agy server (--wait)", "等待活跃对话结束后再重启 agy server（--wait）"))
@@ -435,16 +558,32 @@ func runNext(ctx context.Context, svc *service.Service, args []string, stdout, s
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	swOpts, err := resolveSwitchServerOpts(restart, noRestart, forceRestart, waitRestart, strict)
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	settings, err := loadSettings(svc)
+	if err != nil {
+		return err
+	}
+	swOpts, err := buildSwitchOptions(restartFlagValues{
+		restart:      restart,
+		noRestart:    noRestart,
+		forceRestart: forceRestart,
+		waitRestart:  waitRestart,
+	}, strict, settings.RestartMode())
 	if err != nil {
 		return err
 	}
 
-	res, err := svc.SwitchNext(ctx, service.NextOptions{
-		Group:     group,
-		MinQuota:  minQuota,
-		OnlyIfLow: onlyIfLow,
-	}, swOpts, dryRun)
+	res, err := svc.SwitchNext(ctx, resolveNextOptions(
+		settings,
+		group,
+		minQuota,
+		visited["group"],
+		visited["min-quota"],
+		onlyIfLow,
+	), swOpts, dryRun)
 	if err != nil {
 		return err
 	}
@@ -465,9 +604,6 @@ func runNext(ctx context.Context, svc *service.Service, args []string, stdout, s
 				res.Selected.Alias,
 				res.Reason,
 			))
-			if res.Selected.QuotaSummary != "" {
-				fmt.Fprintln(stdout, i18n.Tf("Cached Quota: %s", "缓存额度: %s", res.Selected.QuotaSummary))
-			}
 			return nil
 		}
 		fmt.Fprintln(stdout, i18n.Tf("Selection reason: %s", "选择依据: %s", res.Reason))
@@ -482,20 +618,23 @@ func runContinue(ctx context.Context, svc *service.Service, args []string, stdin
 	fs := flag.NewFlagSet("continue", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var convID, model, handoffOut, group string
-	var useHandoff, noRestart, forceRestart, dryRun, asJSON, useNext bool
+	var useHandoff, restart, noRestart, forceRestart, waitRestart, strict, dryRun, asJSON, useNext bool
 	var maxMessages, minQuota int
 
 	fs.StringVar(&convID, "conversation", "", i18n.T("Resume a specific conversation ID instead of the latest (-c)", "恢复指定会话 ID（默认恢复最近会话 -c）"))
 	fs.StringVar(&convID, "r", "", i18n.T("Short alias for --conversation", "--conversation 的简写"))
 	fs.StringVar(&model, "model", "", i18n.T("Override model for the resumed session", "为恢复的会话指定模型"))
 	fs.BoolVar(&useNext, "next", false, i18n.T("Automatically select the next recommended account by quota/rotation", "按缓存配额与轮换顺序自动选择下一个可用账号"))
-	fs.StringVar(&group, "group", "", i18n.T("Quota group filter when using --next (gemini or 3p/claude)", "配合 --next 使用的配额分组过滤（gemini 或 3p/claude）"))
-	fs.IntVar(&minQuota, "min-quota", 0, i18n.T("Minimum remaining quota percent threshold when using --next", "配合 --next 使用的最低剩余额度百分比阈值"))
+	fs.StringVar(&group, "group", "", i18n.T("Quota group filter when using --next (default: saved config or all)", "配合 --next 使用的配额分组过滤（默认读取配置或 all）"))
+	fs.IntVar(&minQuota, "min-quota", 0, i18n.T("Minimum remaining quota percent threshold when using --next (default: saved config)", "配合 --next 使用的最低剩余额度百分比阈值（默认读取配置）"))
 	fs.BoolVar(&useHandoff, "handoff", false, i18n.T("Generate a local handoff summary and start a fresh agy session with it", "生成本地交接摘要并用新会话接力"))
 	fs.StringVar(&handoffOut, "handoff-out", "", i18n.T("Custom output path for the handoff summary markdown", "自定义交接摘要输出路径"))
 	fs.IntVar(&maxMessages, "max-messages", 10, i18n.T("Max recent transcript messages to include with --handoff", "--handoff 包含的最近消息上限"))
+	fs.BoolVar(&restart, "restart", false, i18n.T("Restart running agy server before launching agy (default: saved config or auto)", "启动 agy 前重启运行中的 agy server（默认读取配置或自动执行）"))
 	fs.BoolVar(&noRestart, "no-restart", false, i18n.T("Skip `agy server restart` before launching agy", "启动 agy 前跳过 `agy server restart`"))
 	fs.BoolVar(&forceRestart, "force-restart", false, i18n.T("Pass --force to `agy server restart`", "向 `agy server restart` 传递 --force"))
+	fs.BoolVar(&waitRestart, "wait-restart", false, i18n.T("Wait for active turns before restarting agy server (--wait)", "等待活跃对话结束后再重启 agy server（--wait）"))
+	fs.BoolVar(&strict, "strict", false, i18n.T("Abort switch if active agy processes are running", "检测到活跃 agy 进程时中止切号"))
 	fs.BoolVar(&dryRun, "dry-run", false, i18n.T("Show switch and launch plan without changing credentials or launching agy", "仅预览切换与启动计划，不修改凭据也不启动 agy"))
 	fs.BoolVar(&asJSON, "json", false, i18n.T("Output JSON (useful with --dry-run)", "以 JSON 格式输出（可配合 --dry-run）"))
 
@@ -503,10 +642,41 @@ func runContinue(ctx context.Context, svc *service.Service, args []string, stdin
 	if err != nil {
 		return err
 	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+	settings, err := loadSettings(svc)
+	if err != nil {
+		return err
+	}
+	restartMode, continueNoRestart, continueForceRestart, continueWaitRestart, err := buildContinueRestartOptions(restartFlagValues{
+		restart:      restart,
+		noRestart:    noRestart,
+		forceRestart: forceRestart,
+		waitRestart:  waitRestart,
+	}, settings.RestartMode())
+	if err != nil {
+		return err
+	}
+
 	if useNext {
-		plan, nextErr := svc.SelectNext(ctx, service.NextOptions{Group: group, MinQuota: minQuota})
+		if alias != "" {
+			return errors.New(i18n.T("--next cannot be used with an alias", "--next 不能与别名同时使用"))
+		}
+		plan, nextErr := svc.SelectNext(ctx, resolveNextOptions(
+			settings,
+			group,
+			minQuota,
+			visited["group"],
+			visited["min-quota"],
+			false,
+		))
 		if nextErr != nil {
 			return nextErr
+		}
+		if plan.Skipped {
+			return errors.New(plan.Reason)
 		}
 		if plan.Selected == nil {
 			return errors.New(i18n.T("no candidate account found", "未找到可切换账号"))
@@ -516,23 +686,41 @@ func runContinue(ctx context.Context, svc *service.Service, args []string, stdin
 			fmt.Fprintln(stderr, i18n.Tf("Auto-selected %q (%s)", "已自动选择 %q（%s）", alias, plan.Reason))
 		}
 	} else if alias == "" {
-		alias, err = selectAccountInteractive(ctx, svc, stdin, stderr)
+		alias, err = selectAccountInteractiveWithSettings(ctx, svc, settings, stdin, stderr)
 		if err != nil {
+			if errors.Is(err, errSelectionCanceled) {
+				fmt.Fprintln(stderr, i18n.T("Selection canceled.", "已取消选择。"))
+				return nil
+			}
 			return err
 		}
 	}
 
+	var beforeLaunch func(*service.ContinueResult)
+	if !asJSON {
+		beforeLaunch = func(result *service.ContinueResult) { printSwitchResult(result.Switch, stderr, stderr) }
+	}
 	res, err := svc.Continue(ctx, alias, service.ContinueOptions{
 		ConversationID: convID,
 		Model:          model,
 		UseHandoff:     useHandoff,
 		HandoffOut:     handoffOut,
 		MaxMessages:    maxMessages,
-		NoRestart:      noRestart,
-		ForceRestart:   forceRestart,
+		NoRestart:      continueNoRestart,
+		ForceRestart:   continueForceRestart,
+		WaitRestart:    continueWaitRestart,
+		Strict:         strict,
+		BeforeLaunch:   beforeLaunch,
 		DryRun:         dryRun,
 	})
 	if err != nil {
+		if res != nil {
+			if asJSON {
+				_ = writeJSON(stdout, res)
+			} else {
+				printContinueFailure(res, stdout, stderr)
+			}
+		}
 		return err
 	}
 
@@ -541,7 +729,11 @@ func runContinue(ctx context.Context, svc *service.Service, args []string, stdin
 			return writeJSON(stdout, res)
 		}
 		fmt.Fprintln(stdout, i18n.Tf("[dry-run] Target alias: %s", "[预览] 目标账号别名: %s", res.Alias))
-		fmt.Fprintln(stdout, i18n.Tf("[dry-run] Restart server: %t", "[预览] 重启后台服务: %t", !noRestart))
+		fmt.Fprintln(stdout, i18n.Tf("[dry-run] Restart server: %t", "[预览] 重启后台服务: %t", !continueNoRestart))
+		fmt.Fprintln(stdout, i18n.Tf("[dry-run] Restart mode: %s", "[预览] 重启模式: %s", restartMode))
+		if strict {
+			fmt.Fprintln(stdout, i18n.Tf("[dry-run] Strict: %t", "[预览] 严格模式: %t", strict))
+		}
 		fmt.Fprintln(stdout, i18n.Tf("[dry-run] Launch command: %s", "[预览] 启动命令: %s", res.LaunchCmd))
 		return nil
 	}
@@ -550,6 +742,34 @@ func runContinue(ctx context.Context, svc *service.Service, args []string, stdin
 		fmt.Fprintln(stdout, i18n.Tf("Handoff summary: %s", "交接摘要文件: %s", res.Handoff.OutputPath))
 	}
 	return nil
+}
+
+func printContinueFailure(res *service.ContinueResult, stdout, stderr io.Writer) {
+	if res == nil {
+		return
+	}
+	if res.Alias != "" {
+		fmt.Fprintln(stdout, i18n.Tf("Selected account: %q", "已选择账号: %q", res.Alias))
+	}
+	if res.Switch != nil {
+		printSwitchResult(res.Switch, stdout, stderr)
+	}
+	if retry := continueRetryCommand(res); retry != "" {
+		fmt.Fprintln(stdout, i18n.Tf("Retry: %s", "重试: %s", retry))
+	}
+}
+
+func continueRetryCommand(res *service.ContinueResult) string {
+	if res == nil {
+		return ""
+	}
+	if cmd := strings.TrimSpace(res.LaunchCmd); cmd != "" {
+		return cmd
+	}
+	if len(res.LaunchArgs) > 0 {
+		return agy.FormatCommand("agy", res.LaunchArgs)
+	}
+	return ""
 }
 
 func runHandoff(ctx context.Context, svc *service.Service, args []string, stdout, stderr io.Writer) error {
@@ -670,14 +890,23 @@ func runBackup(ctx context.Context, svc *service.Service, args []string, stdout,
 		if target == "" {
 			target = "latest"
 		}
-		swOpts, err := resolveSwitchServerOpts(restart, noRestart, forceRestart, waitRestart, false)
+		settings, err := loadSettings(svc)
+		if err != nil {
+			return err
+		}
+		swOpts, err := buildSwitchOptions(restartFlagValues{
+			restart:      restart,
+			noRestart:    noRestart,
+			forceRestart: forceRestart,
+			waitRestart:  waitRestart,
+		}, false, settings.RestartMode())
 		if err != nil {
 			return err
 		}
 
 		res, err := svc.RestoreBackup(ctx, target, saveAs, swOpts)
 		if err != nil {
-			return err
+			return backupRestoreError(svc, err)
 		}
 		if asJSON {
 			return writeJSON(stdout, res)
@@ -699,6 +928,38 @@ func runBackup(ctx context.Context, svc *service.Service, args []string, stdout,
 		"usage: agy-account backup <list|restore> [args]",
 		"用法: agy-account backup <list|restore> [参数]",
 	))
+}
+
+func backupRestoreError(svc *service.Service, err error) error {
+	if err == nil {
+		return nil
+	}
+	lower := strings.ToLower(err.Error())
+	if !strings.Contains(lower, "backup") && !strings.Contains(lower, "not found") {
+		return err
+	}
+	backups, listErr := svc.ListBackups()
+	if listErr != nil {
+		return err
+	}
+	if len(backups) == 0 {
+		return fmt.Errorf(
+			"%w (no encrypted backups found; backups are created automatically before switch/login; run `agy-account backup list`)",
+			err,
+		)
+	}
+	names := make([]string, 0, 5)
+	for i, b := range backups {
+		if i >= 5 {
+			break
+		}
+		names = append(names, b.Name)
+	}
+	return fmt.Errorf(
+		"%w (available backups: %s; run `agy-account backup list`)",
+		err,
+		strings.Join(names, ", "),
+	)
 }
 
 func runExport(svc *service.Service, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
@@ -982,18 +1243,19 @@ func runUsage(ctx context.Context, svc *service.Service, args []string, stdout i
 		return err
 	}
 	if all {
-		res, err := svc.UsageAll(ctx, force)
-		if err != nil {
-			return err
+		res, batchErr := svc.UsageAll(ctx, force)
+		if res == nil {
+			return batchErr
 		}
 		if asJSON {
-			return writeJSON(stdout, res)
+			return errors.Join(batchErr, writeJSON(stdout, res))
 		}
+		now := time.Now()
 		tw := tabwriter.NewWriter(stdout, 0, 4, 2, ' ', 0)
 		fmt.Fprintln(tw, i18n.T("ALIAS\tEMAIL\tQUOTA\tSTATUS", "别名\t邮箱\t额度摘要\t状态"))
 		for _, item := range res.Accounts {
 			status := i18n.T("ok", "成功")
-			summary := item.Summary
+			summary := service.QuotaDisplay(item.Quota, now)
 			if item.Error != "" {
 				status = "ERR: " + item.Error
 			}
@@ -1002,19 +1264,28 @@ func runUsage(ctx context.Context, svc *service.Service, args []string, stdout i
 		if err := tw.Flush(); err != nil {
 			return err
 		}
-		fmt.Fprintln(stdout, i18n.Tf(
-			"Refreshed %d/%d enabled account(s); restored credentials (%s).",
-			"已刷新 %d/%d 个已启用账号；已恢复原登录态（%s）。",
-			res.Succeeded,
-			res.Total,
-			emptyDash(res.RestoredAlias),
-		))
+		fmt.Fprintln(stdout, i18n.Tf("Refreshed %d/%d enabled account(s).", "已刷新 %d/%d 个已启用账号。",
+			res.Succeeded, res.Total))
+		if res.Restored {
+			if res.RestoredAlias == "" {
+				fmt.Fprintln(stdout, i18n.T("Previous local login restored (no matching saved alias).", "已恢复原本地登录态（无匹配的保存别名）。"))
+			} else {
+				fmt.Fprintln(stdout, i18n.Tf("Previous local login restored: %s.", "已恢复原本地登录态：%s。", res.RestoredAlias))
+			}
+		}
 		printWarnings(stdout, res.Warnings)
-		return nil
+		return batchErr
 	}
-	out, _, _, err := svc.Usage(ctx, asJSON)
+	out, quota, owner, err := svc.Usage(ctx, asJSON)
 	if err != nil {
 		return err
+	}
+	if !asJSON && quota != nil {
+		fmt.Fprintln(stdout, service.QuotaDisplay(quota, time.Now()))
+		if owner == "" {
+			fmt.Fprintln(stdout, i18n.T("No saved account matches this login; the quota was not cached.", "没有保存的账号匹配此登录，额度未缓存。"))
+		}
+		return nil
 	}
 	fmt.Fprintln(stdout, out)
 	return nil
@@ -1030,37 +1301,15 @@ func runHook(ctx context.Context, svc *service.Service, args []string, stdin io.
 	}
 
 	res, err := svc.List(ctx)
-	if err != nil || len(res.Accounts) == 0 {
+	if err != nil {
 		_, writeErr := io.WriteString(stdout, "{}\n")
 		return writeErr
 	}
-
-	active := res.LiveMatchAlias
-	if active == "" {
-		active = res.ActiveAlias
+	msg := buildHookMessage(res, time.Now().UTC())
+	if msg == "" {
+		_, writeErr := io.WriteString(stdout, "{}\n")
+		return writeErr
 	}
-	if active == "" {
-		active = i18n.T("(unmatched)", "（未匹配）")
-	}
-
-	quotaHint := ""
-	now := time.Now().UTC()
-	for _, acc := range res.Accounts {
-		if acc.Alias == active && acc.Quota != nil {
-			if summary := service.FormatQuotaSummary(acc.Quota, now); summary != "" {
-				quotaHint = i18n.Tf(", cached quota: %s", "，缓存额度: %s", summary)
-			}
-			break
-		}
-	}
-
-	msg := i18n.Tf(
-		"agy-account active profile: %s (%d saved%s; use `/agy-account:switch` or `/agy-account:help`).",
-		"agy-account 当前生效账号: %s（共保存 %d 个%s；可使用 `/agy-account:switch` 或 `/agy-account:help`）。",
-		active,
-		len(res.Accounts),
-		quotaHint,
-	)
 
 	payload := map[string]any{
 		"injectSteps": []map[string]any{
@@ -1072,6 +1321,50 @@ func runHook(ctx context.Context, svc *service.Service, args []string, stdin io.
 		},
 	}
 	return writeJSON(stdout, payload)
+}
+
+// buildHookMessage returns an empty string when there is nothing truthful to inject:
+// no saved accounts, or neither a live match nor a recorded active alias.
+func buildHookMessage(res *service.ListResult, now time.Time) string {
+	if res == nil || len(res.Accounts) == 0 {
+		return ""
+	}
+	live := strings.TrimSpace(res.LiveMatchAlias)
+	recorded := strings.TrimSpace(res.ActiveAlias)
+	if live == "" && recorded == "" {
+		return ""
+	}
+
+	target := live
+	if target == "" {
+		target = recorded
+	}
+	quotaHint := ""
+	for _, acc := range res.Accounts {
+		if acc.Alias == target && acc.Quota != nil {
+			if display := service.QuotaDisplay(acc.Quota, now); display != "" {
+				quotaHint = i18n.Tf(", cached quota: %s", "，缓存额度: %s", display)
+			}
+			break
+		}
+	}
+
+	if live != "" {
+		return i18n.Tf(
+			"agy-account active profile: %s (%d saved%s; use `/agy-account:switch` or `/agy-account:help`).",
+			"agy-account 当前生效账号: %s（共保存 %d 个%s；可使用 `/agy-account:switch` 或 `/agy-account:help`）。",
+			live,
+			len(res.Accounts),
+			quotaHint,
+		)
+	}
+	return i18n.Tf(
+		"agy-account: no live credential match; last recorded profile: %s (%d saved%s; use `/agy-account:switch` or `/agy-account:help`).",
+		"agy-account: 未匹配到当前实时凭据；上次记录的账号: %s（共保存 %d 个%s；可使用 `/agy-account:switch` 或 `/agy-account:help`）。",
+		recorded,
+		len(res.Accounts),
+		quotaHint,
+	)
 }
 
 // parseAliasAndFlags allows flags either before or after the positional alias argument.
@@ -1139,93 +1432,17 @@ func parsePositionalAndFlags(fs *flag.FlagSet, args []string) ([]string, error) 
 	return positional, nil
 }
 
-func selectAccountInteractive(ctx context.Context, svc *service.Service, stdin io.Reader, stderr io.Writer) (string, error) {
-	res, err := svc.List(ctx)
-	if err != nil {
-		return "", err
-	}
-	if len(res.Accounts) == 0 {
-		return "", errors.New(i18n.T(
-			"no saved accounts available; run `agy-account save <alias>` first",
-			"暂无已保存账号，请先运行 `agy-account save <别名>`",
-		))
-	}
-
-	now := time.Now().UTC()
-	fmt.Fprintln(stderr, i18n.T("Select an account:", "请选择要切换的账号:"))
-	for i, acc := range res.Accounts {
-		marker := " "
-		if acc.LiveMatch {
-			marker = "*"
-		}
-		extra := []string{}
-		if acc.Email != "" {
-			extra = append(extra, acc.Email)
-		}
-		if q := service.FormatQuotaSummary(acc.Quota, now); q != "" {
-			extra = append(extra, q)
-		}
-		if acc.Note != "" {
-			extra = append(extra, acc.Note)
-		}
-		suffix := ""
-		if len(extra) > 0 {
-			suffix = " (" + strings.Join(extra, " | ") + ")"
-		}
-		fmt.Fprintf(stderr, "  %s %d) %s%s\n", marker, i+1, acc.Alias, suffix)
-	}
-	fmt.Fprint(stderr, i18n.T("Enter number or alias: ", "请输入序号或别名: "))
-
-	reader := bufio.NewReader(stdin)
-	line, err := reader.ReadString('\n')
-	if err != nil && !errors.Is(err, io.EOF) {
-		return "", err
-	}
-	choice := strings.TrimSpace(line)
-	if choice == "" {
-		return "", errors.New(i18n.T("selection canceled", "已取消选择"))
-	}
-	if n, err := strconv.Atoi(choice); err == nil {
-		if n < 1 || n > len(res.Accounts) {
-			return "", errors.New(i18n.Tf("selection %d out of range (1-%d)", "序号 %d 超出范围（1-%d）", n, len(res.Accounts)))
-		}
-		return res.Accounts[n-1].Alias, nil
-	}
-	for _, acc := range res.Accounts {
-		if acc.Alias == choice {
-			return acc.Alias, nil
-		}
-	}
-	return "", errors.New(i18n.Tf("unknown account alias %q", "未找到账号别名 %q", choice))
-}
-
 func defaultAutoRestart() bool {
-	v := strings.ToLower(strings.TrimSpace(os.Getenv("AGY_ACCOUNT_AUTO_RESTART")))
-	switch v {
-	case "0", "false", "no", "off":
-		return false
-	default:
-		return true
-	}
+	return preferences.Settings{}.RestartMode() != preferences.RestartNever
 }
 
 func resolveSwitchServerOpts(restart, noRestart, forceRestart, waitRestart, strict bool) (service.SwitchOptions, error) {
-	if noRestart && (restart || forceRestart || waitRestart) {
-		return service.SwitchOptions{}, errors.New(i18n.T(
-			"cannot pass --no-restart together with --restart/--force-restart/--wait-restart",
-			"不能同时传入 --no-restart 与 --restart/--force-restart/--wait-restart",
-		))
-	}
-	autoRestart := defaultAutoRestart()
-	if noRestart {
-		autoRestart = false
-	}
-	return service.SwitchOptions{
-		RestartServer: autoRestart || restart || forceRestart || waitRestart,
-		ForceRestart:  forceRestart,
-		WaitRestart:   waitRestart,
-		Strict:        strict,
-	}, nil
+	return buildSwitchOptions(restartFlagValues{
+		restart:      restart,
+		noRestart:    noRestart,
+		forceRestart: forceRestart,
+		waitRestart:  waitRestart,
+	}, strict, preferences.Settings{}.RestartMode())
 }
 
 func resolvePassphrase(flagVal string, confirm bool, stdin io.Reader, stderr io.Writer) (string, error) {
@@ -1287,13 +1504,16 @@ Usage:
 Commands:
   save <alias> [--email ...] [--note ...]     Snapshot current signed-in agy account
   login <alias> [--no-browser] [--email ...]  Run agy login and snapshot the new account
-  list [--json]                               List saved accounts and live match
+  list [--json] [--verbose]                   List saved accounts and live match (fingerprint with --verbose)
   status [--json]                             Show live auth, keyring, store, and server status
-  switch [alias] [--no-restart] [--force-restart] [--wait-restart] [--strict]
-                                              Switch credentials & auto-restart running agy server
+  config [--group gemini|3p|all] [--min-quota N] [--restart auto|wait|never] [--reset] [--json]
+  completion bash|zsh|fish                  Print a shell completion script
+                                              Show or persist default quota/restart preferences
+  switch [alias|--back] [--dry-run] [--no-restart] [--force-restart] [--wait-restart] [--strict]
+                                              Switch credentials (or --back) & auto-restart running agy server
   next [--group gemini|3p] [--min-quota N] [--if-low] [--no-restart] [--strict] [--dry-run]
                                               Smart-switch to next enabled account by priority/quota/rotation
-  continue [alias|--next] [--min-quota N] [-r <id>] [--model <m>] [--handoff] [--no-restart] [--dry-run]
+  continue [alias|--next] [--min-quota N] [-r <id>] [--model <m>] [--handoff] [--restart|--no-restart|--wait-restart|--force-restart] [--strict] [--dry-run]
                                               Switch account, restart agy server, and resume coding
   edit <alias> [--note ...] [--email ...] [--priority N] [--disable|--enable]
                                               Update account metadata, priority, or enabled state
@@ -1319,7 +1539,7 @@ Environment Variables:
   AGY_ACCOUNT_LANG          Override display language (zh or en; auto-detected from system locale)
   AGY_ACCOUNT_HOME          Override encrypted profile store directory (default: ~/.config/agy-account)
   AGY_ACCOUNT_KEY_BACKEND   Set "file" to force 0600 file key instead of OS keyring master key storage
-  AGY_ACCOUNT_AUTO_RESTART  Set "0"/"false" to disable automatic agy server restart on switch/next
+  AGY_ACCOUNT_AUTO_RESTART  Set "0"/"false" to disable automatic agy server restart (overrides saved config)
   AGY_ACCOUNT_MAX_BACKUPS   Max encrypted backups to keep during rotation (default: 20)
   AGY_ACCOUNT_PASSPHRASE    Passphrase for non-interactive export/import
   AGY_BRAIN_DIR             Override Antigravity brain directory for stats/handoff
@@ -1334,13 +1554,16 @@ Environment Variables:
 命令:
   save <别名> [--email ...] [--note ...]       保存当前已登录的 agy 账号快照
   login <别名> [--no-browser] [--email ...]    登出后运行 agy login 并自动保存新账号
-  list [--json]                                列出已保存账号、缓存额度与实时匹配状态
+  list [--json] [--verbose]                    列出已保存账号、缓存额度与实时匹配状态（--verbose 显示指纹）
   status [--json]                              查看当前登录态、钥匙串、存储与后台服务状态
-  switch [别名] [--no-restart] [--force-restart] [--wait-restart] [--strict]
-                                               切换当前凭据并自动重启运行中的 agy server
+  config [--group gemini|3p|all] [--min-quota N] [--restart auto|wait|never] [--reset] [--json]
+  completion bash|zsh|fish                    输出 Shell 自动补全脚本
+                                               查看或保存默认配额分组、最低额度与重启策略
+  switch [别名|--back] [--dry-run] [--no-restart] [--force-restart] [--wait-restart] [--strict]
+                                               切换当前凭据（或 --back 切回上一账号）并自动重启运行中的 agy server
   next [--group gemini|3p] [--min-quota N] [--if-low] [--no-restart] [--strict] [--dry-run]
                                                按优先级、最低额度阈值与轮换顺序自动切换下一个可用账号
-  continue [别名|--next] [--min-quota N] [-r <id>] [--model <m>] [--handoff] [--no-restart] [--dry-run]
+  continue [别名|--next] [--min-quota N] [-r <id>] [--model <m>] [--handoff] [--restart|--no-restart|--wait-restart|--force-restart] [--strict] [--dry-run]
                                                一键切号、重启 agy server 并继续编码进度
   edit <别名> [--note ...] [--email ...] [--priority N] [--disable|--enable]
                                                编辑账号备注、邮箱、轮换优先级或启用状态
@@ -1366,7 +1589,7 @@ Environment Variables:
   AGY_ACCOUNT_LANG          手动覆盖显示语言（zh 或 en；默认随系统语言自动检测）
   AGY_ACCOUNT_HOME          覆盖加密快照目录（默认: ~/.config/agy-account）
   AGY_ACCOUNT_KEY_BACKEND   设为 "file" 可强制使用 0600 文件密钥而非系统钥匙串托管主密钥
-  AGY_ACCOUNT_AUTO_RESTART  设为 "0"/"false" 可关闭 switch/next 时的自动重启后台服务
+  AGY_ACCOUNT_AUTO_RESTART  设为 "0"/"false" 可关闭自动重启后台服务（优先于 config 保存值）
   AGY_ACCOUNT_MAX_BACKUPS   加密备份最大保留数量（默认: 20）
   AGY_ACCOUNT_PASSPHRASE    非交互式 export/import 口令
   AGY_BRAIN_DIR             覆盖 stats/handoff 读取的 Antigravity brain 目录

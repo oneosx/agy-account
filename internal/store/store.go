@@ -123,8 +123,9 @@ type AccountSnapshot struct {
 }
 
 type indexFile struct {
-	ActiveAlias string        `json:"active_alias"`
-	Accounts    []AccountMeta `json:"accounts"`
+	ActiveAlias   string        `json:"active_alias"`
+	PreviousAlias string        `json:"previous_alias,omitempty"`
+	Accounts      []AccountMeta `json:"accounts"`
 }
 
 // Store manages AES-256-GCM encrypted account snapshots and non-secret metadata.
@@ -132,6 +133,7 @@ type Store struct {
 	BaseDir     string
 	KeyProvider KeyProvider
 	mu          sync.Mutex
+	lockCtx     context.Context
 }
 
 // DefaultBaseDir resolves the storage root, preferring AGY_ACCOUNT_HOME,
@@ -207,10 +209,6 @@ func (s *Store) Save(alias, email, note string, live *keyring.LiveCredential) (*
 			FileMirror:           live.FileMirror,
 			SavedAt:              now,
 		}
-		if err := s.writeEncrypted(s.accountPath(alias), key, snap); err != nil {
-			return fmt.Errorf("saving encrypted snapshot for %q: %w", alias, err)
-		}
-
 		idx, err := s.loadIndex()
 		if err != nil {
 			return err
@@ -247,9 +245,12 @@ func (s *Store) Save(alias, email, note string, live *keyring.LiveCredential) (*
 			idx.Accounts = append(idx.Accounts, saved)
 		}
 
+		if idx.ActiveAlias != alias || idx.PreviousAlias == alias {
+			idx.PreviousAlias = ""
+		}
 		idx.ActiveAlias = alias
 		sortAccounts(idx.Accounts)
-		return s.saveIndex(idx)
+		return s.commitSnapshot(idx, key, snap)
 	})
 	if err != nil {
 		return nil, err
@@ -318,6 +319,8 @@ func (s *Store) getSnapshotLocked(alias string) (*AccountSnapshot, error) {
 	if err := json.Unmarshal(plaintext, &snap); err != nil {
 		return nil, fmt.Errorf("parsing snapshot %q: %w", alias, err)
 	}
+	// The index and filename are authoritative after an alias rename.
+	snap.Alias = alias
 	return &snap, nil
 }
 
@@ -337,7 +340,7 @@ func (s *Store) BackupLive(reason string, live *keyring.LiveCredential) (string,
 		}
 
 		safeReason := sanitizeReason(reason)
-		stamp := time.Now().UTC().Format("20060102T150405Z")
+		stamp := time.Now().UTC().Format("20060102T150405.000000000Z")
 		backupPath = filepath.Join(s.BaseDir, backupsDir, fmt.Sprintf("%s-%s.enc", stamp, safeReason))
 
 		meta := keyring.InspectMetadata(live.PrimaryPayload())
@@ -420,10 +423,6 @@ func (s *Store) Backfill(alias, email string, live *keyring.LiveCredential) (*Ac
 			FileMirror:           live.FileMirror,
 			SavedAt:              now,
 		}
-		if err := s.writeEncrypted(s.accountPath(alias), key, snap); err != nil {
-			return fmt.Errorf("backfilling encrypted snapshot for %q: %w", alias, err)
-		}
-
 		if resolvedEmail != "" {
 			idx.Accounts[targetIdx].Email = resolvedEmail
 		}
@@ -431,7 +430,7 @@ func (s *Store) Backfill(alias, email string, live *keyring.LiveCredential) (*Ac
 		idx.Accounts[targetIdx].UpdatedAt = now
 		updated = idx.Accounts[targetIdx]
 
-		return s.saveIndex(idx)
+		return s.commitSnapshot(idx, key, snap)
 	})
 	if err != nil {
 		return nil, err
@@ -870,6 +869,9 @@ func (s *Store) Remove(alias string) error {
 		if idx.ActiveAlias == alias {
 			idx.ActiveAlias = ""
 		}
+		if idx.PreviousAlias == alias {
+			idx.PreviousAlias = ""
+		}
 		return s.saveIndex(idx)
 	})
 }
@@ -914,8 +916,14 @@ func (s *Store) Rename(oldAlias, newAlias string) error {
 		if idx.ActiveAlias == oldAlias {
 			idx.ActiveAlias = newAlias
 		}
+		if idx.PreviousAlias == oldAlias {
+			idx.PreviousAlias = newAlias
+		}
 		sortAccounts(idx.Accounts)
-		return s.saveIndex(idx)
+		if err := s.saveIndex(idx); err != nil {
+			return errors.Join(err, os.Rename(s.accountPath(newAlias), s.accountPath(oldAlias)))
+		}
+		return nil
 	})
 }
 
@@ -998,8 +1006,12 @@ func (s *Store) KeyStorageStatus(ctx context.Context) (*KeyStorageStatus, error)
 }
 
 func (s *Store) withLock(createDir bool, fn func() error) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	if s.lockCtx == nil {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+	} else if err := s.lockCtx.Err(); err != nil {
+		return err
+	}
 
 	if createDir {
 		if err := os.MkdirAll(s.BaseDir, 0o700); err != nil {
@@ -1010,12 +1022,28 @@ func (s *Store) withLock(createDir bool, fn func() error) error {
 			return fn()
 		}
 	}
-	return lockFileAndRun(filepath.Join(s.BaseDir, lockFileName), fn)
+	lockPath := filepath.Join(s.BaseDir, lockFileName)
+	if s.lockCtx == nil {
+		return lockFileAndRun(lockPath, fn)
+	}
+	unlock, err := acquireLiveLock(s.lockCtx, lockPath)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if err := s.lockCtx.Err(); err != nil {
+		return err
+	}
+	return fn()
 }
 
 func (s *Store) loadOrCreateKeyLocked() ([]byte, error) {
 	if s.KeyProvider != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), keyOpTimeout)
+		parent := s.lockCtx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(parent, keyOpTimeout)
 		defer cancel()
 		return s.KeyProvider.LoadOrCreateKey(ctx)
 	}

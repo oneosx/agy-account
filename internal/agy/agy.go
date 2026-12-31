@@ -56,6 +56,26 @@ func BuildLaunchArgs(opts LaunchOptions) []string {
 	return args
 }
 
+// FormatCommand builds a copyable POSIX shell command for display, not execution.
+func FormatCommand(binary string, args []string) string {
+	quote := func(word string) string {
+		safe := word != "" && strings.IndexFunc(word, func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+				strings.ContainsRune("_./:-", r))
+		}) < 0
+		if safe {
+			return word
+		}
+		return "'" + strings.ReplaceAll(word, "'", "'\"'\"'") + "'"
+	}
+	words := make([]string, 0, 1+len(args))
+	words = append(words, quote(binary))
+	for _, arg := range args {
+		words = append(words, quote(arg))
+	}
+	return strings.Join(words, " ")
+}
+
 // Launch starts an interactive agy session attached to the current terminal.
 func (c *Client) Launch(ctx context.Context, opts LaunchOptions) error {
 	args := BuildLaunchArgs(opts)
@@ -64,6 +84,9 @@ func (c *Client) Launch(ctx context.Context, opts LaunchOptions) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("running %q: %w", c.Binary+" "+strings.Join(args, " "), err)
 	}
 	return nil
@@ -109,6 +132,9 @@ func (c *Client) Login(ctx context.Context, noBrowser bool) error {
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		return fmt.Errorf("running %q: %w", c.Binary+" "+strings.Join(args, " "), err)
 	}
 	return nil
@@ -165,11 +191,15 @@ func (c *Client) Usage(ctx context.Context, asJSON bool) (string, error) {
 	cmd := exec.CommandContext(ctx, c.Binary, args...)
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	cmd.WaitDelay = 2 * time.Second
 	err := cmd.Run()
 
 	out := strings.TrimSpace(stdout.String())
 	errOut := strings.TrimSpace(stderr.String())
 	if err != nil {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 		if errOut != "" {
 			return "", fmt.Errorf("running agy usage: %w (%s)", err, errOut)
 		}
@@ -192,25 +222,25 @@ func (c *Client) ServerStatus(ctx context.Context) (*ServerStatusResult, error) 
 
 	out, err := exec.CommandContext(ctx, c.Binary, "server", "status").CombinedOutput()
 	text := strings.TrimSpace(string(out))
-	if err == nil {
-		lower := strings.ToLower(text)
-		running := !strings.Contains(lower, "not running") &&
-			!strings.Contains(lower, "stopped") &&
-			!strings.Contains(lower, "inactive")
-		return &ServerStatusResult{
-			Running: running,
-			Output:  text,
-		}, nil
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("checking agy server status: %w", ctx.Err())
 	}
-
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		return &ServerStatusResult{
-			Running: false,
-			Output:  text,
-		}, nil
+	for _, line := range strings.Split(strings.ToLower(text), "\n") {
+		status := strings.TrimSpace(line)
+		status = strings.TrimSpace(strings.TrimPrefix(status, "status:"))
+		switch status {
+		case "inactive", "stopped", "not running", "server is not running", "agy server is not running":
+			return &ServerStatusResult{Output: text}, nil
+		case "active", "running", "server is running", "agy server is running":
+			if err == nil {
+				return &ServerStatusResult{Running: true, Output: text}, nil
+			}
+		}
 	}
-	return nil, fmt.Errorf("checking agy server status: %w", err)
+	if err != nil {
+		return nil, fmt.Errorf("checking agy server status: %w (%s)", err, text)
+	}
+	return nil, errors.New("unrecognized agy server status output")
 }
 
 // ServerRestart runs `agy server restart`.

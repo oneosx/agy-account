@@ -500,16 +500,16 @@ func TestDoctorDetectsLockedKeyringAndCustomDirCollision(t *testing.T) {
 }
 
 type fakeServerController struct {
-	running          bool
-	restartCalls     int
-	forceCalls       int
-	waitCalls        int
-	detachedPID      int
-	detachedCalls    int
-	usageOutputs     []string
-	usageCallIndex   int
-	restartErr       error
-	serverStatusErr  error
+	running         bool
+	restartCalls    int
+	forceCalls      int
+	waitCalls       int
+	detachedPID     int
+	detachedCalls   int
+	usageOutputs    []string
+	usageCallIndex  int
+	restartErr      error
+	serverStatusErr error
 }
 
 func (f *fakeServerController) Usage(_ context.Context, _ bool) (string, error) {
@@ -593,6 +593,7 @@ func TestSwitchAutoRestartModesAndStrictGuard(t *testing.T) {
 	}
 
 	// 3. When shared server is NOT running, RestartServer/DeferRestart safely skips without error.
+	mgr = &keyring.Manager{TokenFile: filepath.Join(tmp, "stopped-token")}
 	ctlStopped := &fakeServerController{running: false}
 	svcStopped := &Service{Store: st, Keyring: mgr, serverCtl: ctlStopped}
 	resStopped, err := svcStopped.Switch(ctx, "work", SwitchOptions{RestartServer: true})
@@ -604,6 +605,7 @@ func TestSwitchAutoRestartModesAndStrictGuard(t *testing.T) {
 	}
 
 	// 4. Synchronous CLI restart when server is running.
+	mgr = &keyring.Manager{TokenFile: filepath.Join(tmp, "sync-token")}
 	ctlSync := &fakeServerController{running: true}
 	svcSync := &Service{Store: st, Keyring: mgr, serverCtl: ctlSync}
 	resSync, err := svcSync.Switch(ctx, "work", SwitchOptions{RestartServer: true})
@@ -612,6 +614,10 @@ func TestSwitchAutoRestartModesAndStrictGuard(t *testing.T) {
 	}
 	if !resSync.ServerRestarted || ctlSync.restartCalls != 1 {
 		t.Fatalf("expected synchronous server restart, got %+v ctl=%+v", resSync, ctlSync)
+	}
+	resSame, err := svcSync.Switch(ctx, "work", SwitchOptions{RestartServer: true})
+	if err != nil || resSame.State != "unchanged" || !resSame.Noop || resSame.BackupPath != "" || ctlSync.restartCalls != 1 {
+		t.Fatalf("same account should skip restart and backup: result=%+v calls=%d err=%v", resSame, ctlSync.restartCalls, err)
 	}
 }
 
